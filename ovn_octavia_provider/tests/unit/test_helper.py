@@ -3371,6 +3371,68 @@ class TestOvnProviderHelper(ovn_base.TestOvnOctaviaBase):
                 self.network.load_balancer[0],
                 self.router, delete=True)
 
+    def _other_router_on_network(self, lbs, gateway=False,
+                                 networks=('10.0.0.1/24',)):
+        port = fakes.FakeOvsdbRow.create_one_ovsdb_row(attrs={
+            'gateway_chassis': ['gw'] if gateway else [],
+            'ha_chassis_group': [],
+            'networks': list(networks),
+            'external_ids': {
+                ovn_const.OVN_NETWORK_NAME_EXT_ID_KEY: self.network.name}})
+        other = fakes.FakeOvsdbRow.create_one_ovsdb_row(attrs={
+            'uuid': uuidutils.generate_uuid(), 'load_balancer': lbs,
+            'ports': [port]})
+        self.helper.ovn_nbdb_api.get_lrs.return_value.execute.return_value = [
+            self.router, other]
+
+    def test_lb_delete_lrp_assoc_r_lb_on_other_router_of_network(self):
+        # The network is still routed to the VIP through the other router.
+        self._other_router_on_network([self.router.load_balancer[0]])
+        self.helper.lb_delete_lrp_assoc(
+            {'network': self.network, 'router': self.router})
+        self.helper._update_lb_to_ls_association.assert_not_called()
+
+    def test_lb_delete_lrp_assoc_r_lb_on_other_router_gateway(self):
+        # A gateway interface does not take the load balancer to the switch.
+        self._other_router_on_network([self.router.load_balancer[0]],
+                                      gateway=True)
+        self.helper.lb_delete_lrp_assoc(
+            {'network': self.network, 'router': self.router})
+        self.helper._update_lb_to_ls_association.assert_called_once_with(
+            self.router.load_balancer[0], network_id=self.network.uuid,
+            associate=False, update_ls_ref=False)
+
+    def test_lb_delete_lrp_assoc_r_lb_other_router_other_ip_version(self):
+        # An IPv6 interface does not take an IPv4 load balancer to the
+        # switch, so it does not keep it there either.
+        self._other_router_on_network([self.router.load_balancer[0]],
+                                      networks=['fd00::1/64'])
+        self.helper.lb_delete_lrp_assoc(
+            {'network': self.network, 'router': self.router})
+        self.helper._update_lb_to_ls_association.assert_called_once_with(
+            self.router.load_balancer[0], network_id=self.network.uuid,
+            associate=False, update_ls_ref=False)
+
+    def test_lb_delete_lrp_assoc_r_lb_not_on_other_router(self):
+        self._other_router_on_network([])
+        self.helper.lb_delete_lrp_assoc(
+            {'network': self.network, 'router': self.router})
+        self.helper._update_lb_to_ls_association.assert_called_once_with(
+            self.router.load_balancer[0], network_id=self.network.uuid,
+            associate=False, update_ls_ref=False)
+
+    def test_lb_delete_lrp_assoc_kept_lb_on_other_router_of_network(self):
+        kept = self.network.load_balancer[0]
+        self._other_router_on_network([kept])
+        with mock.patch.object(self.helper, '_lbs_kept_by_vip',
+                               return_value={kept}), \
+                mock.patch.object(self.helper,
+                                  '_remove_lb_from_detached_ls') as remove:
+            self.helper.lb_delete_lrp_assoc(
+                {'network': self.network, 'router': self.router})
+        remove.assert_not_called()
+        self.helper._update_lb_to_lr_association.assert_not_called()
+
     def test_lb_create_lrp_assoc_handler(self):
         lrp = fakes.FakeOvsdbRow.create_one_ovsdb_row(
             attrs={'external_ids': {ovn_const.OVN_ROUTER_IS_EXT_GW: 'False'}})

@@ -312,8 +312,13 @@ class OvnProviderHelper():
                 self._update_lb_to_lr_association_by_step(
                     nlb, router, delete=True)
 
+        # Another router still on the network keeps there the load balancers
+        # it carries: the network is still routed to their VIPs through it.
+        served = self._lbs_on_other_routers_of_ls(network, router,
+                                                  r_lb | kept)
+
         # Delete all LB on Router from N/W
-        for rlb in r_lb:
+        for rlb in r_lb - served:
             try:
                 self._update_lb_to_ls_association(
                     rlb,
@@ -328,12 +333,39 @@ class OvnProviderHelper():
 
         # A kept load balancer still leaves the detached switch, references
         # included: attached again, the switch gets it back from the router.
-        for klb in kept:
+        for klb in kept - served:
             self._remove_lb_from_detached_ls(klb, network)
 
         # Nothing about a member changed, so no health check event will say
         # that its subnet is no longer routed from the VIP.
         return self._statuses_after_topology_change(nw_lb | r_lb | kept)
+
+    def _lbs_on_other_routers_of_ls(self, ovn_ls, ovn_lr, lbs):
+        """Those of lbs that another router on the switch carries.
+
+        As _add_lb_to_lr_association() takes them from a router to its
+        switches: through an interface that is not a gateway one, of the IP
+        version of the VIP.
+        """
+        served = set()
+        if not lbs:
+            return served
+        for lr in self.ovn_nbdb_api.get_lrs().execute(check_error=True):
+            if lr.uuid == ovn_lr.uuid:
+                continue
+            switches = {}
+            for lb in (set(lbs) & set(lr.load_balancer)) - served:
+                try:
+                    version = netaddr.IPNetwork(lb.external_ids.get(
+                        ovn_const.LB_EXT_IDS_VIP_KEY)).version
+                except (netaddr.AddrFormatError, TypeError, ValueError):
+                    continue
+                if version not in switches:
+                    switches[version] = self._find_ls_for_lr(
+                        lr, ip_version=version)
+                if ovn_ls.name in switches[version]:
+                    served.add(lb)
+        return served
 
     def _remove_lb_from_detached_ls(self, ovn_lb, ovn_ls):
         try:
