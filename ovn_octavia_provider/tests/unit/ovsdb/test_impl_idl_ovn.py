@@ -14,8 +14,10 @@
 
 import os
 from unittest import mock
+import uuid as uuidlib
 
 from neutron.tests import base  # noqa: N530
+from ovs.db import data as ovs_data
 from ovs.db import idl as ovs_idl
 from ovsdbapp.backend import ovs_idl as real_ovs_idl
 from ovsdbapp.backend.ovs_idl import idlutils
@@ -55,6 +57,158 @@ class TestOvnNbIdlForLb(base.BaseTestCase):
                                'set_lock') as set_lock:
             self.idl = impl_idl_ovn.OvnNbIdlForLb(event_lock_name='foo')
         set_lock.assert_called_once_with('foo')
+
+
+class TestLsHasHealthCheckSource(base.BaseTestCase):
+    """The question is asked of a real IDL fed with server updates."""
+
+    SOURCE = '10.0.0.53'
+
+    def setUp(self):
+        super().setUp()
+        ovn_config.register_opts()
+        mock.patch.object(
+            idlutils, 'get_schema_helper',
+            side_effect=lambda x, y: ovs_idl.SchemaHelper(
+                location=schema_files['OVN_Northbound'])).start()
+        self.idl = impl_idl_ovn.OvnNbIdlForLb(notifier=False)
+        self.lbs = self.idl.tables['Load_Balancer'].rows
+        self.index = self.lbs.indexes[impl_idl_ovn.IpPortMappingIndex.NAME]
+        self.api = mock.Mock(tables=self.idl.tables)
+        self.api.lookup.side_effect = self._lookup
+        self.ports = {}
+        for switch in ('a', 'b'):
+            self.ports[switch] = self._insert(
+                'Logical_Switch_Port', name=f'member-{switch}')
+            self._insert('Logical_Switch', name=switch, ports=[
+                'uuid', str(self.ports[switch])])
+
+    def _lookup(self, table, name):
+        for row in self.idl.tables[table].rows.values():
+            if row.name == name:
+                return row
+        raise idlutils.RowNotFound(table=table, col='name', match=name)
+
+    def _update(self, table, uuid, change):
+        self.idl._Idl__parse_update(
+            {table: {str(uuid): change}}, ovs_idl.OVSDB_UPDATE2)
+
+    def _insert(self, table, **columns):
+        uuid = uuidlib.uuid4()
+        self._update(table, uuid, {'insert': columns})
+        return uuid
+
+    def _insert_lb(self, mappings, monitored=True):
+        columns = {'name': 'lb', 'ip_port_mappings': [
+            'map', [list(item) for item in mappings.items()]]}
+        if monitored:
+            columns['health_check'] = ['uuid', str(self._insert(
+                'Load_Balancer_Health_Check', vip='10.0.0.9:80'))]
+        return self._insert('Load_Balancer', **columns)
+
+    def _used(self, switch, source=SOURCE):
+        cmd = impl_idl_ovn.LsHasHealthCheckSourceCommand(
+            self.api, switch, source)
+        cmd.run_idl(None)
+        return cmd.result
+
+    def test_same_address_on_another_network(self):
+        self._insert_lb({'10.0.0.10': f'member-a:{self.SOURCE}'})
+        self.assertTrue(self._used('a'))
+        self.assertFalse(self._used('b'))
+
+    def test_address_is_matched_whole(self):
+        self._insert_lb({'10.0.0.10': f'member-a:{self.SOURCE}'})
+        self.assertFalse(self._used('a', '10.0.0.5'))
+
+    def test_ipv6(self):
+        self._insert_lb({'[fd00::10]': 'member-a:[fd00::53]'})
+        self.assertTrue(self._used('a', 'fd00::53'))
+        self.assertFalse(self._used('a', 'fd00::5'))
+
+    def test_not_monitored(self):
+        self._insert_lb({'10.0.0.10': f'member-a:{self.SOURCE}'},
+                        monitored=False)
+        self.assertFalse(self._used('a'))
+
+    def test_last_of_two_load_balancers(self):
+        mappings = {'10.0.0.10': f'member-a:{self.SOURCE}'}
+        first = self._insert_lb(mappings)
+        second = self._insert_lb(mappings)
+        self._update('Load_Balancer', first, {'delete': None})
+        self.assertTrue(self._used('a'))
+        self._update('Load_Balancer', second, {'delete': None})
+        self.assertFalse(self._used('a'))
+        self.assertEqual({}, self.index._uuids)
+
+    def test_follows_updates(self):
+        mapping = ['10.0.0.10', f'member-a:{self.SOURCE}']
+        lb = self._insert_lb({})
+        # A modify carries the difference: the same key and value again
+        # takes the entry out.
+        self._update('Load_Balancer', lb, {'modify': {
+            'ip_port_mappings': ['map', [mapping]]}})
+        self.assertTrue(self._used('a'))
+        self._update('Load_Balancer', lb, {'modify': {'name': 'renamed'}})
+        self.assertTrue(self._used('a'))
+        self._update('Load_Balancer', lb, {'modify': {
+            'ip_port_mappings': ['map', [mapping]]}})
+        self.assertFalse(self._used('a'))
+        self.assertEqual({}, self.index._uuids)
+
+    def test_indexes_what_the_server_sent(self):
+        lb = self._insert_lb({'10.0.0.10': f'member-a:{self.SOURCE}'})
+        row = self.lbs[lb]
+        # Our own transaction, in flight and about to fail, drops the entry
+        # while another client's change of the column arrives.
+        row.__dict__['_changes'] = {
+            'ip_port_mappings': ovs_data.Datum.default(
+                row._table.columns['ip_port_mappings'].type)}
+        self._update('Load_Balancer', lb, {'modify': {'ip_port_mappings': [
+            'map', [['10.0.0.11', 'other:10.0.0.60']]]}})
+        row.__dict__['_changes'] = {}
+        self.assertTrue(self._used('a'))
+        self.assertEqual((lb,), self.index.get('other:10.0.0.60'))
+
+    def test_notification_failure(self):
+        # Two rows in one update, and whoever listens fails on the first.
+        mappings = {'10.0.0.10': f'member-a:{self.SOURCE}'}
+        changes = {}
+        for name in ('first', 'second'):
+            lb = self._insert_lb({}, monitored=True)
+            changes[str(lb)] = {'modify': {'ip_port_mappings': [
+                'map', [list(item) for item in mappings.items()]]}}
+        with mock.patch.object(self.idl, 'notify', side_effect=ValueError):
+            self.assertRaises(ValueError, self.idl._Idl__parse_update,
+                              {'Load_Balancer': changes},
+                              ovs_idl.OVSDB_UPDATE2)
+        self.assertEqual(
+            2, len(self.index.get(f'member-a:{self.SOURCE}')))
+
+    def test_reconnection(self):
+        self._insert_lb({'10.0.0.10': f'member-a:{self.SOURCE}'})
+        self.idl._Idl__clear()
+        self.assertEqual({}, self.index._uuids)
+
+    def test_transaction_that_fails(self):
+        lb = self._insert_lb({'10.0.0.10': f'member-a:{self.SOURCE}'})
+        txn = ovs_idl.Transaction(self.idl)
+        self.lbs[lb].ip_port_mappings = {}
+        txn.insert(self.idl.tables['Load_Balancer'])
+        self.assertTrue(self._used('a'))
+        self.lbs[lb].delete()
+        txn.abort()
+        self.assertTrue(self._used('a'))
+
+    def test_not_taken_for_an_index_of_the_column(self):
+        mappings = {'10.0.0.10': f'member-a:{self.SOURCE}'}
+        self._insert_lb(mappings)
+        self.assertFalse(idlutils.index_condition_match(
+            self.idl.tables['Load_Balancer'],
+            ('ip_port_mappings', '=', mappings)))
+
+    def test_switch_not_found(self):
+        self.assertRaises(idlutils.RowNotFound, self._used, 'gone')
 
 
 class TestOvnSbIdlForLb(base.BaseTestCase):

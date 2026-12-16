@@ -101,6 +101,37 @@ class FindLbInTableCommand(command.ReadOnlyCommand):
             if self.lb in item.load_balancer]
 
 
+class LsHasHealthCheckSourceCommand(command.ReadOnlyCommand):
+    """Whether a health check probes a port of the switch from source_ip.
+
+    Addresses repeat across networks, so the switch is part of the question.
+    It is answered from the ports of the switch and not from its load
+    balancers: a switch taken off its router loses those, while their
+    ip_port_mappings still name its ports.
+    """
+
+    def __init__(self, api, switch, source_ip):
+        super().__init__(api)
+        self.switch = switch
+        if netaddr.IPAddress(source_ip).version == n_const.IP_VERSION_6:
+            self.source_ip = f'[{source_ip}]'
+        else:
+            self.source_ip = source_ip
+
+    def run_idl(self, txn):
+        ls = self.api.lookup('Logical_Switch', self.switch)
+        lbs = self.api.tables['Load_Balancer'].rows
+        index = lbs.indexes[IpPortMappingIndex.NAME]
+        self.result = False
+        for lsp in ls.ports:
+            value = f'{lsp.name}:{self.source_ip}'
+            for uuid in index.get(value):
+                lb = lbs.get(uuid)
+                if lb and lb.health_check:
+                    self.result = True
+                    return
+
+
 class GetLrsCommand(command.ReadOnlyCommand):
     def run_idl(self, txn):
         self.result = [
@@ -229,6 +260,9 @@ class OvsdbNbOvnIdl(nb_impl_idl.OvnNbApiIdlImpl, Backend):
     def lb_update_member_status(self, lb_uuid, statuses):
         return LbUpdateMemberStatusCommand(self, lb_uuid, statuses)
 
+    def ls_has_health_check_source(self, switch, source_ip):
+        return LsHasHealthCheckSourceCommand(self, switch, source_ip)
+
     def get_lrs(self):
         return GetLrsCommand(self)
 
@@ -249,6 +283,65 @@ class OvsdbSbOvnIdl(sb_impl_idl.OvnSbApiIdlImpl, Backend):
             config.get_ovn_ovsdb_probe_interval())
 
 
+class IpPortMappingIndex:
+    """Load balancers by the values of their ip_port_mappings.
+
+    A value, '<member logical port>:<health check source>', names a port of
+    one switch, so unlike an address it means the same thing everywhere.
+    The index is what keeps a lookup from reading every load balancer.
+
+    The table of rows itself calls add(), remove() and clear(), as for the
+    indexes of python-ovs, whenever a row goes in or out: a change takes the
+    row out and puts it back. Following the notifications instead would miss
+    some, as they come after the rows changed, stop at the first one that
+    raises and say nothing of the rows dropped by a reconnection.
+    """
+
+    # Not the name of the column, by which ovsdbapp finds the indexes it can
+    # use for a condition.
+    NAME = 'ip_port_mapping_values'
+
+    # Read by python-ovs to update an index with the columns a transaction
+    # sets. This one only has what the server sent.
+    columns = ()
+
+    def __init__(self):
+        self._uuids = {}
+
+    @staticmethod
+    def _values(row):
+        # The attribute of the row would give the value of our own
+        # transaction in flight, which may never be committed. There is no
+        # data yet in a row that such a transaction inserts.
+        datum = (row._data or {}).get('ip_port_mappings')
+        if datum is None:
+            return set()
+        return {value.value for value in datum.values.values()}
+
+    def add(self, row):
+        for value in self._values(row):
+            uuids = self._uuids.get(value, ())
+            if row.uuid not in uuids:
+                # A tuple, as nearly every value belongs to a single load
+                # balancer and there is one per monitored member.
+                self._uuids[value] = uuids + (row.uuid,)
+
+    def remove(self, row):
+        for value in self._values(row):
+            left = tuple(uuid for uuid in self._uuids.get(value, ())
+                         if uuid != row.uuid)
+            if left:
+                self._uuids[value] = left
+            else:
+                self._uuids.pop(value, None)
+
+    def clear(self):
+        self._uuids.clear()
+
+    def get(self, value):
+        return self._uuids.get(value, ())
+
+
 class OvnNbIdlForLb(ovsdb_monitor.OvnIdl):
     SCHEMA = "OVN_Northbound"
     TABLES = ('Logical_Switch', 'Load_Balancer', 'Load_Balancer_Health_Check',
@@ -265,6 +358,8 @@ class OvnNbIdlForLb(ovsdb_monitor.OvnIdl):
         super().__init__(
             driver=None, remote=self.conn_string, schema=helper,
             notifier=notifier)
+        self.tables['Load_Balancer'].rows.indexes[
+            IpPortMappingIndex.NAME] = IpPortMappingIndex()
         self.event_lock_name = event_lock_name
         if self.event_lock_name:
             self.set_lock(self.event_lock_name)

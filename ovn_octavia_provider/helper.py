@@ -188,7 +188,6 @@ class OvnProviderHelper():
         # Method to delete the hm port created for subnet_id it there isn't any
         # other health monitor using it
         neutron_client = clients.get_neutron_client()
-        hm_port_ip = None
 
         hm_checks_port = self._neutron_list_ports(
             neutron_client,
@@ -197,18 +196,24 @@ class OvnProviderHelper():
         # hm-port created by a race condition on create_hm_port and we need
         # to ensure no leftover ports remains
         for hm_port in hm_checks_port:
+            hm_port_ip = None
             for fixed_ip in hm_port.fixed_ips:
                 if fixed_ip['subnet_id'] == subnet_id:
                     hm_port_ip = fixed_ip['ip_address']
 
-            if hm_port_ip:
-                lbs = self.ovn_nbdb_api.db_find_rows(
-                    'Load_Balancer', ('health_check', '!=', [])).execute()
-                for lb in lbs:
-                    for k, v in lb.ip_port_mappings.items():
-                        if hm_port_ip in v:
-                            return
-                # Not found any other health monitor using the hm port
+            if not hm_port_ip:
+                continue
+            ls_name = utils.ovn_name(hm_port.network_id)
+            try:
+                in_use = self.ovn_nbdb_api.ls_has_health_check_source(
+                    ls_name, hm_port_ip).execute(check_error=True)
+            except idlutils.RowNotFound:
+                # Neutron has the port, so the switch has to exist: without
+                # it there is no telling who uses the port.
+                LOG.warning('Logical switch %s not found, keeping its health '
+                            'monitor port %s', ls_name, hm_port.id)
+                continue
+            if not in_use:
                 self.delete_port(hm_port.id)
 
     def _ensure_hm_ovn_port(self, network_id, subnet_id, project_id):
