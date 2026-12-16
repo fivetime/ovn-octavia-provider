@@ -1,0 +1,8 @@
+---
+fixes:
+  - |
+    Fixed a member that stayed ``OFFLINE`` while it was healthy, when it was
+    added to a load balancer with a health monitor and another load balancer
+    was already monitoring the same address and port. The status OVN had
+    already given the shared backend was looked up before the new member had
+    a mapping to find it by, and not again afterwards.
