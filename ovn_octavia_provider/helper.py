@@ -1036,15 +1036,14 @@ class OvnProviderHelper():
         return self._find_ovn_lbs(lb_id, protocol=protocol)
 
     def _find_ovn_lb_with_pool_key(self, pool_key):
-        lbs = self.ovn_nbdb_api.db_list_rows(
-            'Load_Balancer').execute(check_error=True)
+        lbs = self.ovn_nbdb_api.lb_find_by_pool_key(
+            pool_key).execute(check_error=True)
         for lb in lbs:
             # Skip load balancers used by port forwarding plugin
             if lb.external_ids.get(ovn_const.OVN_DEVICE_OWNER_EXT_ID_KEY) == (
                     ovn_const.PORT_FORWARDING_PLUGIN):
                 continue
-            if pool_key in lb.external_ids:
-                return lb
+            return lb
 
     def _find_ovn_lb_by_pool_id(self, pool_id):
         pool_key = self._get_pool_key(pool_id)
@@ -4016,27 +4015,17 @@ class OvnProviderHelper():
         return constants.ERROR
 
     def _lookup_lbhcs_by_hm_id(self, hm_id):
-        lbhc_rows = self.ovn_nbdb_api.db_list_rows(
-            'Load_Balancer_Health_Check').execute(check_error=True)
-        lbhcs = []
-        for lbhc in lbhc_rows:
-            if (ovn_const.LB_EXT_IDS_HM_KEY in lbhc.external_ids and
-                    lbhc.external_ids[ovn_const.LB_EXT_IDS_HM_KEY] == hm_id):
-                lbhcs.append(lbhc)
+        lbhcs = self.ovn_nbdb_api.lbhc_find_by_health_monitor(
+            hm_id).execute(check_error=True)
         if lbhcs:
             return lbhcs
         raise idlutils.RowNotFound(table='Load_Balancer_Health_Check',
                                    col='external_ids', match=hm_id)
 
     def _find_ovn_lb_from_hm_id(self, hm_id, lbhc_vip=None):
-        lbs = self.ovn_nbdb_api.db_list_rows(
-            'Load_Balancer').execute(check_error=True)
-        ovn_lb = None
-        for lb in lbs:
-            if (ovn_const.LB_EXT_IDS_HMS_KEY in lb.external_ids.keys() and
-                    hm_id in lb.external_ids[ovn_const.LB_EXT_IDS_HMS_KEY]):
-                ovn_lb = lb
-                break
+        lbs = self.ovn_nbdb_api.lb_find_by_health_monitor(
+            hm_id).execute(check_error=True)
+        ovn_lb = lbs[0] if lbs else None
 
         try:
             lbhcs_by_hm_id = self._lookup_lbhcs_by_hm_id(hm_id)
@@ -4345,8 +4334,8 @@ class OvnProviderHelper():
         if netaddr.IPNetwork(member_ip).version == n_const.IP_VERSION_6:
             member_ip = f'[{member_ip}]'
         mappings[member_ip] = member_src
-        lbs = self.ovn_nbdb_api.db_find_rows(
-            'Load_Balancer', ('ip_port_mappings', '=', mappings),
+        lbs = self.ovn_nbdb_api.lb_find_by_ip_port_mapping(
+            member_src, ('ip_port_mappings', '=', mappings),
             ('protocol', '=', row.protocol[0])).execute()
         return lbs if lbs else None
 
@@ -4403,13 +4392,12 @@ class OvnProviderHelper():
                 mapping = mappings.get(mapping_key)
                 if not mapping:
                     continue
-                conditions = [('ip', '=', mb_ip), ('port', '=', int(mb_port)),
-                              ('logical_port', '=', mapping.split(':', 1)[0])]
+                conditions = [('ip', '=', mb_ip), ('port', '=', int(mb_port))]
                 if ovn_lb.protocol:
                     conditions.append(('protocol', '=', ovn_lb.protocol[0]))
                 try:
-                    rows = sb_api.db_find_rows(
-                        'Service_Monitor', *conditions).execute(
+                    rows = sb_api.service_monitor_find_by_port(
+                        mapping.split(':', 1)[0], *conditions).execute(
                             check_error=True)
                 except Exception:
                     LOG.exception('Could not read the health check status '

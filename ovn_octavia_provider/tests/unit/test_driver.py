@@ -1989,7 +1989,10 @@ class TestOvnProviderDriver(ovn_base.TestOvnOctaviaBase):
             {'id': self.member_id}]}
         mock_hm_create.return_value = {constants.HEALTHMONITORS: [
             {'id': self.healthmonitor_id}]}
-        self.driver._ensure_loadbalancer(self.ref_lb_fully_populated)
+        with mock.patch.object(
+                ovn_helper.OvnProviderHelper, '_find_ovn_lb_from_hm_id',
+                return_value=([], None)):
+            self.driver._ensure_loadbalancer(self.ref_lb_fully_populated)
         mock_lb_create.assert_called_once_with(
             self.driver._get_loadbalancer_request_info(
                 self.ref_lb_fully_populated),

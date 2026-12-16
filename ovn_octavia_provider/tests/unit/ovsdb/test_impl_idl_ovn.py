@@ -59,10 +59,8 @@ class TestOvnNbIdlForLb(base.BaseTestCase):
         set_lock.assert_called_once_with('foo')
 
 
-class TestLsHasHealthCheckSource(base.BaseTestCase):
-    """The question is asked of a real IDL fed with server updates."""
-
-    SOURCE = '10.0.0.53'
+class _FedIdl(base.BaseTestCase):
+    """A real IDL fed with server updates."""
 
     def setUp(self):
         super().setUp()
@@ -73,6 +71,23 @@ class TestLsHasHealthCheckSource(base.BaseTestCase):
                 location=schema_files['OVN_Northbound'])).start()
         self.idl = impl_idl_ovn.OvnNbIdlForLb(notifier=False)
         self.lbs = self.idl.tables['Load_Balancer'].rows
+
+    def _update(self, table, uuid, change):
+        self.idl._Idl__parse_update(
+            {table: {str(uuid): change}}, ovs_idl.OVSDB_UPDATE2)
+
+    def _insert(self, table, **columns):
+        uuid = uuidlib.uuid4()
+        self._update(table, uuid, {'insert': columns})
+        return uuid
+
+
+class TestLsHasHealthCheckSource(_FedIdl):
+
+    SOURCE = '10.0.0.53'
+
+    def setUp(self):
+        super().setUp()
         self.index = self.lbs.indexes[impl_idl_ovn.IpPortMappingIndex.NAME]
         self.api = mock.Mock(tables=self.idl.tables)
         self.api.lookup.side_effect = self._lookup
@@ -88,15 +103,6 @@ class TestLsHasHealthCheckSource(base.BaseTestCase):
             if row.name == name:
                 return row
         raise idlutils.RowNotFound(table=table, col='name', match=name)
-
-    def _update(self, table, uuid, change):
-        self.idl._Idl__parse_update(
-            {table: {str(uuid): change}}, ovs_idl.OVSDB_UPDATE2)
-
-    def _insert(self, table, **columns):
-        uuid = uuidlib.uuid4()
-        self._update(table, uuid, {'insert': columns})
-        return uuid
 
     def _insert_lb(self, mappings, monitored=True):
         columns = {'name': 'lb', 'ip_port_mappings': [
@@ -209,6 +215,106 @@ class TestLsHasHealthCheckSource(base.BaseTestCase):
 
     def test_switch_not_found(self):
         self.assertRaises(idlutils.RowNotFound, self._used, 'gone')
+
+
+class TestFindByIndex(_FedIdl):
+
+    def setUp(self):
+        super().setUp()
+        self.api = mock.Mock(tables=self.idl.tables)
+
+    def _find(self, method, *args):
+        cmd = getattr(impl_idl_ovn.OvsdbNbOvnIdl, method)(self.api, *args)
+        cmd.run_idl(None)
+        return {row.uuid for row in cmd.result}
+
+    @staticmethod
+    def _map(**values):
+        return ['map', [[k, v] for k, v in values.items()]]
+
+    def test_load_balancer_of_a_pool(self):
+        lb = self._insert('Load_Balancer', name='a', external_ids=self._map(
+            **{'pool_1': 'member_x', 'pool_2:D': '', 'listener_3': '80:pool_3',
+               'enabled': 'True'}))
+        self._insert('Load_Balancer', name='b',
+                     external_ids=self._map(pool_4=''))
+        self.assertEqual({lb}, self._find('lb_find_by_pool_key', 'pool_1'))
+        self.assertEqual({lb}, self._find('lb_find_by_pool_key', 'pool_2:D'))
+        for absent in ('pool_2', 'pool_3', 'listener_3', 'pool_'):
+            self.assertEqual(set(), self._find('lb_find_by_pool_key', absent))
+
+    def test_pool_disabled(self):
+        lb = self._insert('Load_Balancer', name='a',
+                          external_ids=self._map(pool_1='m'))
+        self._update('Load_Balancer', lb, {'modify': {
+            'external_ids': self._map(**{'pool_1': 'm', 'pool_1:D': 'm'})}})
+        self.assertEqual(set(), self._find('lb_find_by_pool_key', 'pool_1'))
+        self.assertEqual({lb}, self._find('lb_find_by_pool_key', 'pool_1:D'))
+
+    def test_load_balancer_of_a_health_monitor(self):
+        key = ovn_const.LB_EXT_IDS_HMS_KEY
+        lbs = [self._insert('Load_Balancer', name=name, external_ids=self._map(
+            **{key: jsonutils.dumps(hms)}))
+            for name, hms in (('a', ['hm-1', 'hm-2']), ('b', ['hm-2']))]
+        find = 'lb_find_by_health_monitor'
+        self.assertEqual({lbs[0]}, self._find(find, 'hm-1'))
+        self.assertEqual(set(lbs), self._find(find, 'hm-2'))
+        self.assertEqual(set(), self._find(find, 'hm'))
+
+    def test_health_monitors_that_cannot_be_read(self):
+        # Failing would leave the rows of the IDL half updated.
+        for stored in ('', 'hm-1', '{"hm-1": 1}', '[["hm-1"], 1, null]', '1'):
+            self._insert('Load_Balancer', name='a', external_ids=self._map(
+                **{ovn_const.LB_EXT_IDS_HMS_KEY: stored}))
+        self.assertEqual(5, len(self.lbs))
+        self.assertEqual(
+            set(), self._find('lb_find_by_health_monitor', 'hm-1'))
+
+    def test_health_checks_of_a_health_monitor(self):
+        key = ovn_const.LB_EXT_IDS_HM_KEY
+        checks = [self._insert('Load_Balancer_Health_Check', vip=vip,
+                               external_ids=self._map(**{key: hm}))
+                  for vip, hm in (('10.0.0.1:80', 'hm-1'),
+                                  ('198.51.100.1:80', 'hm-1'),
+                                  ('10.0.0.2:80', 'hm-2'))]
+        self._insert('Load_Balancer_Health_Check', vip='10.0.0.3:80')
+        self.assertEqual(set(checks[:2]), self._find(
+            'lbhc_find_by_health_monitor', 'hm-1'))
+
+    def test_load_balancers_of_a_health_check_event(self):
+        def insert(protocol, member='10.0.0.10'):
+            return self._insert(
+                'Load_Balancer', name='a', protocol=protocol,
+                ip_port_mappings=self._map(**{member: 'lsp:10.0.0.53'}))
+        tcp = insert('tcp')
+        insert('udp')
+        insert('tcp', '10.0.0.11')
+        insert(['set', []])
+        self.assertEqual({tcp}, self._find(
+            'lb_find_by_ip_port_mapping', 'lsp:10.0.0.53',
+            ('ip_port_mappings', '=', {'10.0.0.10': 'lsp:10.0.0.53'}),
+            ('protocol', '=', 'tcp')))
+
+
+class TestServiceMonitorFindByPort(base.BaseTestCase):
+
+    def test_find(self):
+        ovn_config.register_opts()
+        mock.patch.object(
+            idlutils, 'get_schema_helper',
+            side_effect=lambda x, y: ovs_idl.SchemaHelper(
+                location=schema_files['OVN_Southbound'])).start()
+        idl = impl_idl_ovn.OvnSbIdlForLb()
+        uuids = []
+        for port, number in (('lsp-1', 80), ('lsp-1', 81), ('lsp-2', 80)):
+            uuids.append(uuidlib.uuid4())
+            idl._Idl__parse_update({'Service_Monitor': {str(uuids[-1]): {
+                'insert': {'logical_port': port, 'ip': '10.0.0.1',
+                           'port': number}}}}, ovs_idl.OVSDB_UPDATE2)
+        cmd = impl_idl_ovn.OvsdbSbOvnIdl.service_monitor_find_by_port(
+            mock.Mock(tables=idl.tables), 'lsp-1', ('port', '=', 80))
+        cmd.run_idl(None)
+        self.assertEqual([uuids[0]], [row.uuid for row in cmd.result])
 
 
 class TestOvnSbIdlForLb(base.BaseTestCase):
