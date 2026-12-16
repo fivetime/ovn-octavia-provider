@@ -7209,10 +7209,13 @@ class TestOvnProviderHelper(ovn_base.TestOvnOctaviaBase):
             Port(name='%s%s' % (ovn_const.LB_HM_PORT_PREFIX,
                                 self.vip_dict['vip_subnet_id']),
                  id='fake_uuid',
+                 network_id='fake_network',
                  fixed_ips=[{'subnet_id': 'another_subnet_id',
                              'ip_address': '10.1.2.3'},
                             {'subnet_id': self.vip_dict['vip_subnet_id'],
                              'ip_address': '10.0.0.3'}])]
+        self.helper.ovn_nbdb_api.ls_has_health_check_source.return_value.\
+            execute.return_value = False
         self.helper._clean_up_hm_port(self.vip_dict['vip_subnet_id'])
         expected_call = [
             mock.call(),
@@ -7388,19 +7391,13 @@ class TestOvnProviderHelper(ovn_base.TestOvnOctaviaBase):
             Port(name='%s%s' % (ovn_const.LB_HM_PORT_PREFIX,
                                 self.vip_dict['vip_subnet_id']),
                  id='fake_uuid',
+                 network_id='fake_network',
                  fixed_ips=[{'subnet_id': 'another_subnet_id',
                              'ip_address': '10.1.2.3'},
                             {'subnet_id': self.vip_dict['vip_subnet_id'],
                              'ip_address': '10.0.0.3'}])]
-        fake_lb_unrelated = fakes.FakeOvsdbRow.create_one_ovsdb_row(
-            attrs={
-                'ip_port_mappings': {'10.1.2.4': 'fake_member_lgp:10.1.2.3'}})
-        fake_lb_hm_port_in_use = fakes.FakeOvsdbRow.create_one_ovsdb_row(
-            attrs={
-                'ip_port_mappings': {'10.1.2.4': 'fake_member_lgp:10.1.2.3',
-                                     '10.0.0.4': 'fake_member_lgp:10.0.0.3'}})
-        self.helper.ovn_nbdb_api.db_find_rows.return_value.\
-            execute.return_value = [fake_lb_unrelated, fake_lb_hm_port_in_use]
+        in_use = self.helper.ovn_nbdb_api.ls_has_health_check_source
+        in_use.return_value.execute.return_value = True
         self.helper._clean_up_hm_port(self.vip_dict['vip_subnet_id'])
         expected_call = [
             mock.call(),
@@ -7408,6 +7405,39 @@ class TestOvnProviderHelper(ovn_base.TestOvnOctaviaBase):
                 name='%s%s' % (ovn_const.LB_HM_PORT_PREFIX,
                                self.vip_dict['vip_subnet_id']))]
         net_cli.assert_has_calls(expected_call)
+        in_use.assert_called_once_with('neutron-fake_network', '10.0.0.3')
+        del_port.assert_not_called()
+
+    @mock.patch('ovn_octavia_provider.common.clients.get_neutron_client')
+    @mock.patch.object(ovn_helper.OvnProviderHelper, 'delete_port')
+    def test__clean_up_hm_port_duplicates(self, del_port, net_cli):
+        subnet_id = self.vip_dict['vip_subnet_id']
+        net_cli.return_value.ports.return_value = [
+            Port(name='hm', id=port_id, network_id='fake_network',
+                 fixed_ips=fixed_ips)
+            for port_id, fixed_ips in (
+                ('used', [{'subnet_id': subnet_id, 'ip_address': '10.0.0.3'}]),
+                ('no_ip', []),
+                ('unused', [{'subnet_id': subnet_id,
+                             'ip_address': '10.0.0.4'}]))]
+        self.helper.ovn_nbdb_api.ls_has_health_check_source.side_effect = (
+            lambda switch, ip: mock.Mock(**{
+                'execute.return_value': ip == '10.0.0.3'}))
+        self.helper._clean_up_hm_port(subnet_id)
+        del_port.assert_called_once_with('unused')
+
+    @mock.patch('ovn_octavia_provider.common.clients.get_neutron_client')
+    @mock.patch.object(ovn_helper.OvnProviderHelper, 'delete_port')
+    def test__clean_up_hm_port_switch_not_found(self, del_port, net_cli):
+        subnet_id = self.vip_dict['vip_subnet_id']
+        net_cli.return_value.ports.return_value = [
+            Port(name='hm', id='fake_uuid', network_id='fake_network',
+                 fixed_ips=[{'subnet_id': subnet_id,
+                             'ip_address': '10.0.0.3'}])]
+        self.helper.ovn_nbdb_api.ls_has_health_check_source.return_value.\
+            execute.side_effect = idlutils.RowNotFound(
+                table='Logical_Switch', col='name', match='fake')
+        self.helper._clean_up_hm_port(subnet_id)
         del_port.assert_not_called()
 
     @mock.patch('ovn_octavia_provider.common.clients.get_neutron_client')

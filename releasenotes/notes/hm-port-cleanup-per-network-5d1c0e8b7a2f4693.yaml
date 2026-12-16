@@ -1,0 +1,10 @@
+---
+fixes:
+  - |
+    The port used as the source of the health checks of a subnet is now
+    removed when the last health monitor using it goes away, even if another
+    network has a health monitor port with the same IP address. The addresses
+    in use were compared without regard to the network, so on clouds where
+    tenants use the same CIDRs the port was left behind for good and the
+    network could not be deleted. The check also no longer reads every OVN
+    load balancer.
