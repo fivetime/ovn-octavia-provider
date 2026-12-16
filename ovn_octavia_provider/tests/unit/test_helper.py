@@ -140,8 +140,10 @@ class TestOvnProviderHelper(ovn_base.TestOvnOctaviaBase):
             ovn_const.OVN_MEMBER_STATUS_KEY: '{}'}
         self.helper.ovn_nbdb_api.db_find.return_value.\
             execute.return_value = [self.ovn_lb]
-        self.helper.ovn_nbdb_api.db_list_rows.return_value.\
-            execute.return_value = [self.ovn_lb]
+        self.helper.ovn_nbdb_api.lb_find_by_health_monitor.return_value.\
+            execute.return_value = []
+        self.helper.ovn_nbdb_api.lbhc_find_by_health_monitor.return_value.\
+            execute.return_value = []
         self.mock_find_lb_pool_key = mock.patch.object(
             self.helper,
             '_find_ovn_lb_with_pool_key',
@@ -657,8 +659,8 @@ class TestOvnProviderHelper(ovn_base.TestOvnOctaviaBase):
                 ovn_const.PORT_FORWARDING_PLUGIN,
             pool_key: 'it_is_a_pool_party',
         }
-        self.helper.ovn_nbdb_api.db_list_rows.return_value.\
-            execute.return_value = [test_lb]
+        find = self.helper.ovn_nbdb_api.lb_find_by_pool_key
+        find.return_value.execute.return_value = [test_lb]
         f = self.real_helper_find_ovn_lb_with_pool_key
 
         # Ensure lb is not found, due to its device owner
@@ -670,8 +672,10 @@ class TestOvnProviderHelper(ovn_base.TestOvnOctaviaBase):
         test_lb.external_ids.pop(ovn_const.OVN_DEVICE_OWNER_EXT_ID_KEY)
         found = f(pool_key)
         self.assertEqual(found, test_lb)
+        find.assert_called_with(pool_key)
 
         # Ensure lb is not found, due to its pool_key not found
+        find.return_value.execute.return_value = []
         found = f(self.helper._get_pool_key(uuidutils.generate_uuid()))
         self.assertIsNone(found)
 
@@ -6398,8 +6402,10 @@ class TestOvnProviderHelper(ovn_base.TestOvnOctaviaBase):
         self._get_pool_listeners.stop()
         pool_key = 'pool_%s' % self.pool_id
         self.ovn_hm_lb.external_ids[pool_key] = self.member_line
-        self.helper.ovn_nbdb_api.db_list_rows.return_value.\
-            execute.side_effect = [[self.ovn_hm_lb], [self.ovn_hm]]
+        self.helper.ovn_nbdb_api.lb_find_by_health_monitor.return_value.\
+            execute.return_value = [self.ovn_hm_lb]
+        self.helper.ovn_nbdb_api.lbhc_find_by_health_monitor.return_value.\
+            execute.return_value = [self.ovn_hm]
         status = self.helper.hm_delete(self.health_monitor)
         self.assertEqual(status['healthmonitors'][0]['provisioning_status'],
                          constants.DELETED)
@@ -6430,8 +6436,10 @@ class TestOvnProviderHelper(ovn_base.TestOvnOctaviaBase):
         pool_key = 'pool_%s' % self.pool_id
         self.ovn_hm_lb.external_ids[pool_key] = self.member_line
         self.ovn_hm_lb.external_ids['pool_fake'] = self.member_line
-        self.helper.ovn_nbdb_api.db_list_rows.return_value.\
-            execute.side_effect = [[self.ovn_hm_lb], [self.ovn_hm]]
+        self.helper.ovn_nbdb_api.lb_find_by_health_monitor.return_value.\
+            execute.return_value = [self.ovn_hm_lb]
+        self.helper.ovn_nbdb_api.lbhc_find_by_health_monitor.return_value.\
+            execute.return_value = [self.ovn_hm]
         status = self.helper.hm_delete(self.health_monitor)
         self.assertEqual(status['healthmonitors'][0]['provisioning_status'],
                          constants.DELETED)
@@ -6462,8 +6470,10 @@ class TestOvnProviderHelper(ovn_base.TestOvnOctaviaBase):
         self._get_pool_listeners.stop()
         pool_key = 'pool_%s' % self.pool_id
         self.ovn_hm_lb.external_ids[pool_key] = ''
-        self.helper.ovn_nbdb_api.db_list_rows.return_value.\
-            execute.side_effect = [[self.ovn_hm_lb], [self.ovn_hm]]
+        self.helper.ovn_nbdb_api.lb_find_by_health_monitor.return_value.\
+            execute.return_value = [self.ovn_hm_lb]
+        self.helper.ovn_nbdb_api.lbhc_find_by_health_monitor.return_value.\
+            execute.return_value = [self.ovn_hm]
         status = self.helper.hm_delete(self.health_monitor)
         self.assertEqual(status['healthmonitors'][0]['provisioning_status'],
                          constants.DELETED)
@@ -6489,10 +6499,10 @@ class TestOvnProviderHelper(ovn_base.TestOvnOctaviaBase):
             expected_destroy_calls)
 
     def test_hm_delete_row_not_found(self):
-        self.helper.ovn_nbdb_api.db_list_rows.return_value.\
+        self.helper.ovn_nbdb_api.lb_find_by_health_monitor.return_value.\
+            execute.return_value = []
+        self.helper.ovn_nbdb_api.lbhc_find_by_health_monitor.return_value.\
             execute.return_value = [self.ovn_hm]
-        self.helper.ovn_nbdb_api.db_find_rows.side_effect = (
-            [idlutils.RowNotFound])
         status = self.helper.hm_delete(self.health_monitor)
         self.assertEqual(status['healthmonitors'][0]['provisioning_status'],
                          constants.DELETED)
@@ -6501,10 +6511,10 @@ class TestOvnProviderHelper(ovn_base.TestOvnOctaviaBase):
         self.helper.ovn_nbdb_api.db_clear.assert_not_called()
 
     def test_hm_delete_hm_not_found(self):
-        self.helper.ovn_nbdb_api.db_list_rows.return_value.\
-            execute.return_value = [self.ovn_hm]
-        self.helper.ovn_nbdb_api.db_find_rows.return_value.\
-            execute.return_value = [self.ovn_hm_lb]
+        self.helper.ovn_nbdb_api.lb_find_by_health_monitor.return_value.\
+            execute.return_value = []
+        self.helper.ovn_nbdb_api.lbhc_find_by_health_monitor.return_value.\
+            execute.return_value = []
         self.health_monitor['id'] = 'id_not_found'
         status = self.helper.hm_delete(self.health_monitor)
         self.assertEqual(status['healthmonitors'][0]['provisioning_status'],
@@ -6812,7 +6822,7 @@ class TestOvnProviderHelper(ovn_base.TestOvnOctaviaBase):
                 "health check not found for purge.")
 
     def test_hm_update_event_offline(self):
-        self.helper.ovn_nbdb_api.db_find_rows.return_value.\
+        self.helper.ovn_nbdb_api.lb_find_by_ip_port_mapping.return_value.\
             execute.return_value = [self.ovn_hm_lb]
         self.hm_update_event = ovn_event.ServiceMonitorUpdateEvent(
             self.helper)
@@ -6835,14 +6845,15 @@ class TestOvnProviderHelper(ovn_base.TestOvnOctaviaBase):
                  'status': ovn_const.HM_EVENT_MEMBER_PORT_OFFLINE},
             'type': 'hm_update_event'}
         self.mock_add_request.assert_called_once_with(expected)
-        self.helper.ovn_nbdb_api.db_find_rows.assert_called_once_with(
-            'Load_Balancer',
+        find = self.helper.ovn_nbdb_api.lb_find_by_ip_port_mapping
+        find.assert_called_once_with(
+            'a-logical-port:' + src_ip,
             ('ip_port_mappings', '=',
              {self.member_address: 'a-logical-port:' + src_ip}),
             ('protocol', '=', self.ovn_hm_lb.protocol[0]))
 
     def test_hm_update_event_offline_by_delete(self):
-        self.helper.ovn_nbdb_api.db_find_rows.return_value.\
+        self.helper.ovn_nbdb_api.lb_find_by_ip_port_mapping.return_value.\
             execute.return_value = [self.ovn_hm_lb]
         self.hm_update_event = ovn_event.ServiceMonitorUpdateEvent(
             self.helper)
@@ -6864,14 +6875,15 @@ class TestOvnProviderHelper(ovn_base.TestOvnOctaviaBase):
                  'status': ovn_const.HM_EVENT_MEMBER_PORT_ONLINE},
             'type': 'hm_update_event'}
         self.mock_add_request.assert_called_once_with(expected)
-        self.helper.ovn_nbdb_api.db_find_rows.assert_called_once_with(
-            'Load_Balancer',
+        find = self.helper.ovn_nbdb_api.lb_find_by_ip_port_mapping
+        find.assert_called_once_with(
+            'a-logical-port:' + src_ip,
             ('ip_port_mappings', '=',
              {self.member_address: 'a-logical-port:' + src_ip}),
             ('protocol', '=', self.ovn_hm_lb.protocol[0]))
 
     def test_hm_update_event_lb_not_found(self):
-        self.helper.ovn_nbdb_api.db_find_rows.return_value.\
+        self.helper.ovn_nbdb_api.lb_find_by_ip_port_mapping.return_value.\
             execute.return_value = []
         self.hm_update_event = ovn_event.ServiceMonitorUpdateEvent(
             self.helper)
@@ -6886,7 +6898,7 @@ class TestOvnProviderHelper(ovn_base.TestOvnOctaviaBase):
         self.mock_add_request.assert_not_called()
 
     def test_hm_update_event_lb_row_not_found(self):
-        self.helper.ovn_nbdb_api.db_find_rows.\
+        self.helper.ovn_nbdb_api.lb_find_by_ip_port_mapping.\
             side_effect = [idlutils.RowNotFound]
         self.hm_update_event = ovn_event.ServiceMonitorUpdateEvent(
             self.helper)
@@ -6903,7 +6915,7 @@ class TestOvnProviderHelper(ovn_base.TestOvnOctaviaBase):
     def test_hm_update_event_created_offline(self):
         # northd may insert the row already offline; for a backend that is
         # down that insert is the only event there will ever be.
-        self.helper.ovn_nbdb_api.db_find_rows.return_value.\
+        self.helper.ovn_nbdb_api.lb_find_by_ip_port_mapping.return_value.\
             execute.return_value = [self.ovn_hm_lb]
         event = ovn_event.ServiceMonitorUpdateEvent(self.helper)
         row = fakes.FakeOvsdbRow.create_one_ovsdb_row(
@@ -7237,13 +7249,13 @@ class TestOvnProviderHelper(ovn_base.TestOvnOctaviaBase):
         }
 
         fake_lb = mock.Mock(name='ovn_lb')
-        self.helper.ovn_nbdb_api.db_find_rows.return_value.execute.\
-            return_value = [fake_lb]
+        find = self.helper.ovn_nbdb_api.lb_find_by_ip_port_mapping
+        find.return_value.execute.return_value = [fake_lb]
 
         result = self.helper._get_lbs_on_hm_event(row)
 
-        self.helper.ovn_nbdb_api.db_find_rows.assert_called_once_with(
-            'Load_Balancer',
+        find.assert_called_once_with(
+            'lp-123:[2001:db8::1]',
             ('ip_port_mappings', '=', expected_mappings),
             ('protocol', '=', 'tcp')
         )
@@ -7734,13 +7746,14 @@ class TestOvnProviderHelper(ovn_base.TestOvnOctaviaBase):
                                            '10.0.0.2': 'lsp-2:10.0.0.100'}
         row = mock.Mock(status=ovn_const.HM_EVENT_MEMBER_PORT_ONLINE)
         sb_api = mock.Mock()
-        sb_api.db_find_rows.return_value.execute.return_value = [row]
+        sb_api.service_monitor_find_by_port.return_value.\
+            execute.return_value = [row]
         with mock.patch.object(self.helper,
                                'sm_update_event_handler') as handler:
             self.helper.lb_member_status_handler(self.ovn_hm_lb, sb_api)
-        sb_api.db_find_rows.assert_called_once_with(
-            'Service_Monitor', ('ip', '=', '10.0.0.2'), ('port', '=', 80),
-            ('logical_port', '=', 'lsp-2'), ('protocol', '=', 'tcp'))
+        sb_api.service_monitor_find_by_port.assert_called_once_with(
+            'lsp-2', ('ip', '=', '10.0.0.2'), ('port', '=', 80),
+            ('protocol', '=', 'tcp'))
         handler.assert_called_once_with(row)
 
     def test_lb_member_status_handler_waits_for_a_row_without_status(self):
@@ -7749,14 +7762,14 @@ class TestOvnProviderHelper(ovn_base.TestOvnOctaviaBase):
         self.ovn_hm_lb.ip_port_mappings = {
             '[2001:db8::5]': 'lsp-6:[2001:db8::100]'}
         sb_api = mock.Mock()
-        sb_api.db_find_rows.return_value.execute.return_value = [
-            mock.Mock(status=[])]
+        sb_api.service_monitor_find_by_port.return_value.\
+            execute.return_value = [mock.Mock(status=[])]
         with mock.patch.object(self.helper,
                                'sm_update_event_handler') as handler:
             self.helper.lb_member_status_handler(self.ovn_hm_lb, sb_api)
-        sb_api.db_find_rows.assert_called_once_with(
-            'Service_Monitor', ('ip', '=', '2001:db8::5'), ('port', '=', 80),
-            ('logical_port', '=', 'lsp-6'), ('protocol', '=', 'tcp'))
+        sb_api.service_monitor_find_by_port.assert_called_once_with(
+            'lsp-6', ('ip', '=', '2001:db8::5'), ('port', '=', 80),
+            ('protocol', '=', 'tcp'))
         handler.assert_not_called()
 
     def _set_second_pool(self, members, statuses):

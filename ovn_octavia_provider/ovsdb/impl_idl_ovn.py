@@ -132,6 +132,23 @@ class LsHasHealthCheckSourceCommand(command.ReadOnlyCommand):
                     return
 
 
+class FindByIndexCommand(command.ReadOnlyCommand):
+    """The rows an index has for a value, that meet the conditions."""
+
+    def __init__(self, api, index, value, *conditions):
+        super().__init__(api)
+        self.index = index
+        self.value = value
+        self.conditions = conditions
+
+    def run_idl(self, txn):
+        rows = self.api.tables[self.index.TABLE].rows
+        found = [rows[uuid]
+                 for uuid in rows.indexes[self.index.NAME].get(self.value)]
+        self.result = [rowview.RowView(row) for row in found
+                       if idlutils.row_match(row, self.conditions)]
+
+
 class GetLrsCommand(command.ReadOnlyCommand):
     def run_idl(self, txn):
         self.result = [
@@ -263,6 +280,19 @@ class OvsdbNbOvnIdl(nb_impl_idl.OvnNbApiIdlImpl, Backend):
     def ls_has_health_check_source(self, switch, source_ip):
         return LsHasHealthCheckSourceCommand(self, switch, source_ip)
 
+    def lb_find_by_pool_key(self, pool_key):
+        return FindByIndexCommand(self, PoolKeyIndex, pool_key)
+
+    def lb_find_by_health_monitor(self, hm_id):
+        return FindByIndexCommand(self, LbHealthMonitorIndex, hm_id)
+
+    def lb_find_by_ip_port_mapping(self, value, *conditions):
+        return FindByIndexCommand(self, IpPortMappingIndex, value,
+                                  *conditions)
+
+    def lbhc_find_by_health_monitor(self, hm_id):
+        return FindByIndexCommand(self, HealthCheckMonitorIndex, hm_id)
+
     def get_lrs(self):
         return GetLrsCommand(self)
 
@@ -282,24 +312,31 @@ class OvsdbSbOvnIdl(sb_impl_idl.OvnSbApiIdlImpl, Backend):
         self.idl._session.reconnect.set_probe_interval(
             config.get_ovn_ovsdb_probe_interval())
 
+    def service_monitor_find_by_port(self, logical_port, *conditions):
+        return FindByIndexCommand(self, ServiceMonitorPortIndex, logical_port,
+                                  *conditions)
 
-class IpPortMappingIndex:
-    """Load balancers by the values of their ip_port_mappings.
 
-    A value, '<member logical port>:<health check source>', names a port of
-    one switch, so unlike an address it means the same thing everywhere.
-    The index is what keeps a lookup from reading every load balancer.
+class RowIndex:
+    """Rows of a table by values found in them.
+
+    What keeps a lookup from reading the whole table when ovsdbapp has no
+    index for it: its own are of whole columns, not of what is in a map.
 
     The table of rows itself calls add(), remove() and clear(), as for the
     indexes of python-ovs, whenever a row goes in or out: a change takes the
     row out and puts it back. Following the notifications instead would miss
     some, as they come after the rows changed, stop at the first one that
-    raises and say nothing of the rows dropped by a reconnection.
+    raises and say nothing of the rows dropped by a reconnection. An
+    exception here would leave the table half updated, so values() must not
+    raise whatever the row holds.
     """
 
+    TABLE = None
+    COLUMN = None
     # Not the name of the column, by which ovsdbapp finds the indexes it can
     # use for a condition.
-    NAME = 'ip_port_mapping_values'
+    NAME = None
 
     # Read by python-ovs to update an index with the columns a transaction
     # sets. This one only has what the server sent.
@@ -308,22 +345,28 @@ class IpPortMappingIndex:
     def __init__(self):
         self._uuids = {}
 
+    @classmethod
+    def install(cls, idl):
+        idl.tables[cls.TABLE].rows.indexes[cls.NAME] = cls()
+
     @staticmethod
-    def _values(row):
+    def values(datum):
+        """The values to find a row by, from the datum of COLUMN."""
+        raise NotImplementedError()
+
+    def _values(self, row):
         # The attribute of the row would give the value of our own
         # transaction in flight, which may never be committed. There is no
         # data yet in a row that such a transaction inserts.
-        datum = (row._data or {}).get('ip_port_mappings')
-        if datum is None:
-            return set()
-        return {value.value for value in datum.values.values()}
+        datum = (row._data or {}).get(self.COLUMN)
+        return set() if datum is None else set(self.values(datum))
 
     def add(self, row):
         for value in self._values(row):
             uuids = self._uuids.get(value, ())
             if row.uuid not in uuids:
-                # A tuple, as nearly every value belongs to a single load
-                # balancer and there is one per monitored member.
+                # A tuple, as nearly every value belongs to a single row.
+                # Not for a value that thousands of rows share.
                 self._uuids[value] = uuids + (row.uuid,)
 
     def remove(self, row):
@@ -342,6 +385,83 @@ class IpPortMappingIndex:
         return self._uuids.get(value, ())
 
 
+def _map_value(datum, key):
+    for atom, value in datum.values.items():
+        if atom.value == key:
+            return value.value
+    return None
+
+
+class IpPortMappingIndex(RowIndex):
+    """Load balancers by the values of their ip_port_mappings.
+
+    A value, '<member logical port>:<health check source>', names a port of
+    one switch, so unlike an address it means the same thing everywhere.
+    """
+    TABLE = 'Load_Balancer'
+    COLUMN = 'ip_port_mappings'
+    NAME = 'ip_port_mapping_values'
+
+    @staticmethod
+    def values(datum):
+        return [value.value for value in datum.values.values()]
+
+
+class PoolKeyIndex(RowIndex):
+    """Load balancers by the keys of the pools in their external_ids."""
+    TABLE = 'Load_Balancer'
+    COLUMN = 'external_ids'
+    NAME = 'pool_keys'
+
+    @staticmethod
+    def values(datum):
+        return [atom.value for atom in datum.values
+                if atom.value.startswith(ovn_const.LB_EXT_IDS_POOL_PREFIX)]
+
+
+class LbHealthMonitorIndex(RowIndex):
+    """Load balancers by the IDs of the health monitors they list."""
+    TABLE = 'Load_Balancer'
+    COLUMN = 'external_ids'
+    NAME = 'lb_health_monitors'
+
+    @staticmethod
+    def values(datum):
+        stored = _map_value(datum, ovn_const.LB_EXT_IDS_HMS_KEY)
+        if not stored:
+            return []
+        try:
+            hm_ids = jsonutils.loads(stored)
+        except ValueError:
+            return []
+        if not isinstance(hm_ids, list):
+            return []
+        return [hm_id for hm_id in hm_ids if isinstance(hm_id, str)]
+
+
+class HealthCheckMonitorIndex(RowIndex):
+    """Health checks by the ID of the health monitor they are for."""
+    TABLE = 'Load_Balancer_Health_Check'
+    COLUMN = 'external_ids'
+    NAME = 'health_check_monitor'
+
+    @staticmethod
+    def values(datum):
+        hm_id = _map_value(datum, ovn_const.LB_EXT_IDS_HM_KEY)
+        return [hm_id] if hm_id else []
+
+
+class ServiceMonitorPortIndex(RowIndex):
+    """Service monitors by the logical port they probe."""
+    TABLE = 'Service_Monitor'
+    COLUMN = 'logical_port'
+    NAME = 'service_monitor_port'
+
+    @staticmethod
+    def values(datum):
+        return [atom.value for atom in datum.values]
+
+
 class OvnNbIdlForLb(ovsdb_monitor.OvnIdl):
     SCHEMA = "OVN_Northbound"
     TABLES = ('Logical_Switch', 'Load_Balancer', 'Load_Balancer_Health_Check',
@@ -358,8 +478,9 @@ class OvnNbIdlForLb(ovsdb_monitor.OvnIdl):
         super().__init__(
             driver=None, remote=self.conn_string, schema=helper,
             notifier=notifier)
-        self.tables['Load_Balancer'].rows.indexes[
-            IpPortMappingIndex.NAME] = IpPortMappingIndex()
+        for index in (IpPortMappingIndex, PoolKeyIndex, LbHealthMonitorIndex,
+                      HealthCheckMonitorIndex):
+            index.install(self)
         self.event_lock_name = event_lock_name
         if self.event_lock_name:
             self.set_lock(self.event_lock_name)
@@ -381,6 +502,7 @@ class OvnSbIdlForLb(ovsdb_monitor.OvnIdl):
             helper.register_table(table)
         super().__init__(
             driver=None, remote=self.conn_string, schema=helper)
+        ServiceMonitorPortIndex.install(self)
         self.event_lock_name = event_lock_name
         if self.event_lock_name:
             self.set_lock(self.event_lock_name)

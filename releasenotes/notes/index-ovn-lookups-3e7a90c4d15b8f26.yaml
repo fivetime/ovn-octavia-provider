@@ -1,0 +1,8 @@
+---
+fixes:
+  - |
+    Finding the load balancer of a pool, of a health monitor or of a health
+    check event no longer reads every OVN load balancer, and finding the
+    status already known for a member no longer reads every service monitor.
+    With 100,000 load balancers each of these took from 3 to 13 seconds, and
+    requests and health check events are handled one at a time.
