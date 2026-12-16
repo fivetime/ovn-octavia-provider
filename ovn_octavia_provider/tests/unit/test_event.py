@@ -30,9 +30,12 @@ class TestLoadBalancerMemberStatusEvent(ovn_base.TestOvnOctaviaBase):
         self.assertTrue(self.event.match_fn(self.event.ROW_CREATE, row, None))
         self.assertTrue(self.event.match_fn(
             self.event.ROW_UPDATE, row, mock.Mock(spec=['external_ids'])))
-        # Only a change of external_ids leaves a member without a status.
+        # The mapping of a new member comes after its external_ids.
+        self.assertTrue(self.event.match_fn(
+            self.event.ROW_UPDATE, row, mock.Mock(spec=['ip_port_mappings'])))
+        # No other change leaves a member without a status.
         self.assertFalse(self.event.match_fn(
-            self.event.ROW_UPDATE, row, mock.Mock(spec=[])))
+            self.event.ROW_UPDATE, row, mock.Mock(spec=['vips'])))
         # Without monitors there is nothing to replay.
         row.ip_port_mappings = {}
         self.assertFalse(self.event.match_fn(

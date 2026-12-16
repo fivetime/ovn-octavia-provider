@@ -83,6 +83,8 @@ class LoadBalancerMemberStatusEvent(row_event.RowEvent):
     or enabled again, behind a row that already has a status gets no event
     of its own. When a load balancer appears or its external_ids change,
     its members stored without a status are looked up in the Southbound.
+    The row is found through ip_port_mappings, written after the member is
+    in external_ids, so a change of those counts as well.
     """
 
     def __init__(self, driver, sb_api):
@@ -94,7 +96,9 @@ class LoadBalancerMemberStatusEvent(row_event.RowEvent):
         self.sb_api = sb_api
 
     def match_fn(self, event, row, old):
-        if event == self.ROW_UPDATE and not hasattr(old, 'external_ids'):
+        if event == self.ROW_UPDATE and not (
+                hasattr(old, 'external_ids') or
+                hasattr(old, 'ip_port_mappings')):
             return False
         return bool(row.ip_port_mappings)
 
