@@ -17,6 +17,11 @@ from octavia_lib.common import constants
 LRP_PREFIX = "lrp-"
 OVN_NAME_PREFIX = "neutron-"
 LB_HM_PORT_PREFIX = "ovn-lb-hm-"
+# Seconds a new health monitor port is kept before it may be found unused:
+# its mapping is written after it is created, maybe by another process.
+HM_PORT_MIN_AGE = 120
+# Keys of NB_Global external_ids recording a one-off task as done.
+OVN_MAINTENANCE_KEY_PREFIX = 'ovn-octavia-provider:maintenance:'
 LB_VIP_PORT_PREFIX = "ovn-lb-vip-"
 LB_VIP_ADDIT_PORT_PREFIX = "ovn-lb-vip-additional-"
 OVN_PORT_NAME_EXT_ID_KEY = 'neutron:port_name'

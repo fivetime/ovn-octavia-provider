@@ -35,6 +35,48 @@ class TestDBInconsistenciesPeriodics(ovn_base.TestOvnOctaviaBase):
         self.ovn_nbdb_api = mock.patch.object(self.maint, 'ovn_nbdb_api')
         self.ovn_nbdb_api.start()
 
+    def _nb_global(self, external_ids):
+        row = mock.Mock(uuid='nb-global', external_ids=external_ids)
+        self.maint.ovn_nbdb_api.db_list_rows.side_effect = lambda table: (
+            mock.Mock(**{'execute.return_value': [row]}))
+
+    def test_done(self):
+        key = ovn_const.OVN_MAINTENANCE_KEY_PREFIX + 'task'
+        self._nb_global({key: 'done'})
+        self.assertTrue(self.maint._done('task'))
+        self.assertFalse(self.maint._done('other'))
+        self._nb_global({key: 'started'})
+        self.assertFalse(self.maint._done('task'))
+        self.maint.ovn_nbdb_api.db_list_rows.assert_called_with('NB_Global')
+
+    def test_mark_done(self):
+        self._nb_global({})
+        self.maint._mark_done('task')
+        self.maint.ovn_nbdb_api.db_set.assert_called_once_with(
+            'NB_Global', 'nb-global', ('external_ids', {
+                ovn_const.OVN_MAINTENANCE_KEY_PREFIX + 'task': 'done'}))
+
+    @mock.patch('ovn_octavia_provider.common.clients.get_neutron_client')
+    def test_one_off_tasks_done_before(self, net_cli):
+        for task in (self.maint.change_device_owner_lb_hm_ports,
+                     self.maint.add_device_owner_lb_vip_ports):
+            with mock.patch.object(self.maint, '_done', return_value=True):
+                self.assertRaises(periodics.NeverAgain, task)
+        net_cli.assert_not_called()
+
+    @mock.patch('ovn_octavia_provider.common.clients.get_neutron_client')
+    def test_one_off_tasks_record_they_are_done(self, net_cli):
+        net_cli.return_value.ports.return_value = []
+        self.maint.ovn_nbdb_api.db_list_rows.return_value.\
+            execute.return_value = []
+        for task, name in (
+                (self.maint.change_device_owner_lb_hm_ports, 'hm-port-owner'),
+                (self.maint.add_device_owner_lb_vip_ports, 'vip-port-owner')):
+            with mock.patch.object(self.maint, '_done', return_value=False), \
+                    mock.patch.object(self.maint, '_mark_done') as mark:
+                self.assertRaises(periodics.NeverAgain, task)
+            mark.assert_called_once_with(name)
+
     @mock.patch('ovn_octavia_provider.common.clients.get_neutron_client')
     def test_change_device_owner_lb_hm_ports(self, net_cli):
         ovn_lb_hm_ports = [

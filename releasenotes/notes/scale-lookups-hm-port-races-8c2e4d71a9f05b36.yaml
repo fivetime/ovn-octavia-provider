@@ -1,0 +1,21 @@
+---
+fixes:
+  - |
+    Deleting a health monitor now reports the statuses of its pool, listeners
+    and load balancer again. Its members become ``NO_MONITOR``, and the pool
+    no longer stays in the ``ERROR`` the health check had given it.
+  - |
+    When two processes created the health monitor port of a subnet at once,
+    every later health monitor on that subnet failed, as the port could no
+    longer be looked up by name. All now use the oldest one. A health monitor
+    port created less than 120 seconds ago is no longer deleted as unused,
+    since the mapping that uses it may not be written yet; it is checked again
+    later.
+other:
+  - |
+    Finding the router of a member subnet looks the router up by the name
+    Neutron stores on its port instead of reading every router. The health
+    checks of a dead chassis are found through an index instead of reading
+    every ``Service_Monitor`` row. The one-off maintenance tasks that check
+    the device owner of VIP and health monitor ports record that they are
+    done in ``NB_Global`` and do not run again on later starts.

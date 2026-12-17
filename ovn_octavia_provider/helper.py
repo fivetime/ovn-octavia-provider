@@ -28,6 +28,7 @@ from oslo_config import cfg
 from oslo_log import log as logging
 from oslo_serialization import jsonutils
 from oslo_utils import strutils
+from oslo_utils import timeutils
 from ovn_octavia_provider.ovsdb import ovsdb_monitor
 from ovsdbapp.backend.ovs_idl import connection
 from ovsdbapp.backend.ovs_idl import idlutils
@@ -84,6 +85,9 @@ class OvnProviderHelper():
         # One of them is held by whoever adds a user to the health monitor
         # port of a subnet, or removes the port for having none.
         self._hm_port_locks = [threading.RLock() for _ in range(64)]
+        # Subnets whose port was too new to delete, to be checked again.
+        self._hm_port_retries = set()
+        self._hm_port_retry_lock = threading.Lock()
         self._octavia_driver_lib = o_driver_lib.DriverLibrary()
         ovsdb_monitor.check_and_set_ssl_files('OVN_Northbound')
         self._init_lb_actions()
@@ -206,6 +210,12 @@ class OvnProviderHelper():
         # hm-port created by a race condition on create_hm_port and we need
         # to ensure no leftover ports remains
         for hm_port in hm_checks_port:
+            young = self._hm_port_young_for(hm_port)
+            if young:
+                # Another process, or the incus provider, may have made it
+                # and not yet written the mapping that shows it in use.
+                self._retry_hm_port_clean_up(subnet_id, young)
+                continue
             hm_port_ip = None
             for fixed_ip in hm_port.fixed_ips:
                 if fixed_ip['subnet_id'] == subnet_id:
@@ -226,17 +236,48 @@ class OvnProviderHelper():
             if not in_use:
                 self.delete_port(hm_port.id)
 
+    @staticmethod
+    def _hm_port_young_for(hm_port):
+        """How much longer a health monitor port is too new to delete."""
+        try:
+            created = timeutils.parse_isotime(hm_port.created_at)
+        except Exception:
+            return 0
+        age = timeutils.delta_seconds(
+            created, timeutils.utcnow(with_timezone=True))
+        return max(0, ovn_const.HM_PORT_MIN_AGE - age)
+
+    def _retry_hm_port_clean_up(self, subnet_id, delay):
+        with self._hm_port_retry_lock:
+            if subnet_id in self._hm_port_retries:
+                return
+            self._hm_port_retries.add(subnet_id)
+
+        def retry():
+            with self._hm_port_retry_lock:
+                self._hm_port_retries.discard(subnet_id)
+            try:
+                self._clean_up_hm_port(subnet_id)
+            except Exception:
+                LOG.exception('Could not clean up the health monitor port of '
+                              'subnet %s', subnet_id)
+
+        timer = threading.Timer(delay + 1, retry)
+        timer.daemon = True
+        timer.start()
+
     def _ensure_hm_ovn_port(self, network_id, subnet_id, project_id):
         # We will use a dedicated port for this, so we should find the one
         # related to the network id, if not found, create a new one and use it.
 
         neutron_client = clients.get_neutron_client()
-        hm_checks_port = self._neutron_find_port(
+        hm_checks_port = list(self._neutron_list_ports(
             neutron_client,
             network_id=network_id,
-            name_or_id=f'{ovn_const.LB_HM_PORT_PREFIX}{subnet_id}')
+            name=f'{ovn_const.LB_HM_PORT_PREFIX}{subnet_id}'))
         if hm_checks_port:
-            return hm_checks_port
+            # Two processes can both create one; all then use the same.
+            return min(hm_checks_port, key=lambda port: port.id)
         return self._create_hm_port(network_id, subnet_id, project_id)
 
     def _get_nw_router_info_on_interface_event(self, lrp):
@@ -1459,6 +1500,21 @@ class OvnProviderHelper():
         lrp_name = lsp_router_port.options.get('router-port')
         if not lrp_name:
             return
+
+        # Neutron names the router on its port, which spares reading every
+        # router and its ports; the scan below is for a port it did not.
+        try:
+            lrp = self.ovn_nbdb_api.lookup('Logical_Router_Port', lrp_name)
+            lr = self.ovn_nbdb_api.lookup(
+                'Logical_Router', utils.ovn_name(lrp.external_ids[
+                    ovn_const.OVN_ROUTER_NAME_EXT_ID_KEY]))
+        except (idlutils.RowNotFound, KeyError):
+            lr = None
+        if lr is not None and (
+                any(port.uuid == lrp.uuid for port in lr.ports) or
+                utils.ovn_lrouter_port_name(lr.external_ids.get(
+                    ovn_const.OVN_GW_PORT_EXT_ID_KEY)) == lrp_name):
+            return lr
 
         lrs = self.ovn_nbdb_api.get_lrs().execute(check_error=True)
         for lr in lrs:
@@ -4362,6 +4418,20 @@ class OvnProviderHelper():
             status[constants.LISTENERS].append(
                 {constants.ID: listener,
                     constants.PROVISIONING_STATUS: constants.ACTIVE})
+
+        # The members are NO_MONITOR now, so a pool the health check had
+        # put in ERROR is not any more, nor what its status decided.
+        try:
+            current = self._get_current_operating_statuses(ovn_lb)
+        except Exception:
+            LOG.exception('Could not work out the statuses of load balancer '
+                          '%s after deleting health monitor %s',
+                          ovn_lb.name, hm_id)
+        else:
+            for kind in (constants.LOADBALANCERS, constants.LISTENERS,
+                         constants.POOLS):
+                if current.get(kind):
+                    status[kind] = current[kind]
         return status
 
     def _get_lbs_on_hm_event(self, row):
@@ -4501,9 +4571,8 @@ class OvnProviderHelper():
             return []
         monitors = []
         for name in sorted(dead):
-            rows = sb_api.db_find_rows(
-                'Service_Monitor', ('chassis_name', '=', name)
-            ).execute(check_error=True)
+            rows = sb_api.service_monitor_find_by_chassis(name).execute(
+                check_error=True)
             monitors.extend(
                 row for row in rows
                 if row.status == ovn_const.HM_EVENT_MEMBER_PORT_ONLINE and
