@@ -12,7 +12,9 @@
 #    under the License.
 #
 import collections
+from concurrent import futures
 import copy
+import time
 from unittest import mock
 
 from neutron_lib import constants as n_const
@@ -9973,3 +9975,228 @@ class TestDeadChassisMonitors(ovn_base.TestOvnOctaviaBase):
             table='Load_Balancer', col='ip_port_mappings', match='x')
         self._monitor('ch-dead', '10.0.0.1')
         self.assertEqual(['10.0.0.1'], self._offline({'ch-dead'}, 4))
+
+
+class TestRequests(ovn_base.TestOvnOctaviaBase):
+    """What the requests run beside, and after."""
+
+    def setUp(self):
+        super().setUp()
+        ovn_conf.register_opts()
+        self.helper = self._helper()
+
+    def _helper(self):
+        with mock.patch.object(ovn_helper.workers,
+                               'OrderedWorkers') as ordered:
+            helper = ovn_helper.OvnProviderHelper()
+        self.handle, self.count = ordered.call_args.args
+        self.submit = ordered.return_value.submit
+        ordered.return_value.threads = [None] * self.count
+        return helper
+
+    def _key(self, req_type, info):
+        self.submit.reset_mock()
+        request = {'type': req_type, 'info': info}
+        self.helper.add_request(request)
+        self.submit.assert_called_once_with(mock.ANY, request)
+        return self.submit.call_args.args[0]
+
+    def test_load_balancer_requests(self):
+        for req_type in (ovn_const.REQ_TYPE_LB_CREATE,
+                         ovn_const.REQ_TYPE_LB_UPDATE,
+                         ovn_const.REQ_TYPE_LB_DELETE):
+            self.assertEqual('lb', self._key(req_type, {'id': 'lb'}))
+
+    def test_requests_that_name_their_load_balancer(self):
+        for req_type in (ovn_const.REQ_TYPE_LISTENER_CREATE,
+                         ovn_const.REQ_TYPE_LISTENER_UPDATE,
+                         ovn_const.REQ_TYPE_LISTENER_DELETE,
+                         ovn_const.REQ_TYPE_POOL_CREATE,
+                         ovn_const.REQ_TYPE_POOL_UPDATE,
+                         ovn_const.REQ_TYPE_POOL_DELETE):
+            self.assertEqual('lb', self._key(
+                req_type, {'id': 'other', 'loadbalancer_id': 'lb'}))
+
+    def test_requests_that_name_their_pool(self):
+        ovn_lb = mock.Mock()
+        ovn_lb.name = 'lb'
+        with mock.patch.object(self.helper, '_find_ovn_lb_by_pool_id',
+                               return_value=('key', ovn_lb)) as find:
+            for req_type in (ovn_const.REQ_TYPE_HM_CREATE,
+                             ovn_const.REQ_TYPE_HM_UPDATE,
+                             ovn_const.REQ_TYPE_HM_DELETE):
+                self.assertEqual('lb', self._key(
+                    req_type, {'id': 'hm', 'pool_id': 'pool'}))
+            for req_type in (ovn_const.REQ_TYPE_MEMBER_CREATE,
+                             ovn_const.REQ_TYPE_MEMBER_UPDATE,
+                             ovn_const.REQ_TYPE_MEMBER_DELETE,
+                             ovn_const.REQ_TYPE_HANDLE_MEMBER_DVR):
+                self.assertEqual('lb', self._key(
+                    req_type, [{'id': 'member', 'pool_id': 'pool'}]))
+            find.assert_called_with('pool')
+
+    def test_members_that_come_with_their_pool(self):
+        pool = {'id': 'pool', 'loadbalancer_id': 'lb'}
+        member = [{'id': 'member', 'pool_id': 'pool'}]
+        with mock.patch.object(self.helper, '_find_ovn_lb_by_pool_id',
+                               return_value=('key', None)) as find:
+            self._key(ovn_const.REQ_TYPE_POOL_CREATE, pool)
+            self.assertEqual('lb', self._key(
+                ovn_const.REQ_TYPE_MEMBER_CREATE, member))
+            find.assert_not_called()
+            # Created, or not: OVN is asked again.
+            with mock.patch.dict(
+                    self.helper._lb_request_func_maps,
+                    {ovn_const.REQ_TYPE_POOL_CREATE: mock.Mock(
+                        side_effect=ValueError)}):
+                self.handle({'type': ovn_const.REQ_TYPE_POOL_CREATE,
+                             'info': pool})
+            self.assertEqual({}, self.helper._new_pools)
+            self.assertIsNone(self._key(
+                ovn_const.REQ_TYPE_MEMBER_CREATE, member))
+
+    def test_a_pool_that_cannot_be_looked_up(self):
+        with mock.patch.object(self.helper, '_find_ovn_lb_by_pool_id',
+                               side_effect=ValueError):
+            self.assertIsNone(self._key(
+                ovn_const.REQ_TYPE_HM_DELETE,
+                {'id': 'hm', 'pool_id': 'pool'}))
+
+    def test_a_pool_without_members(self):
+        self.assertEqual('', self._key(ovn_const.REQ_TYPE_MEMBER_CREATE, []))
+
+    def test_router_interface_requests_run_alone(self):
+        for req_type in (ovn_const.REQ_TYPE_LB_CREATE_LRP_ASSOC,
+                         ovn_const.REQ_TYPE_LB_DELETE_LRP_ASSOC):
+            self.assertIsNone(self._key(
+                req_type, {'network': 'n', 'router': 'r'}))
+
+    def test_floating_ip_requests(self):
+        ovn_lb = mock.Mock()
+        ovn_lb.name = 'lb'
+        self.assertEqual('lb', self._key(
+            ovn_const.REQ_TYPE_HANDLE_VIP_FIP, {'ovn_lb': ovn_lb}))
+
+    def test_an_event_for_several_load_balancers(self):
+        ovn_lbs = [mock.Mock(), mock.Mock()]
+        ovn_lbs[0].name, ovn_lbs[1].name = 'one', 'two'
+        self.helper.add_request({
+            'type': ovn_const.REQ_TYPE_HM_UPDATE_EVENT,
+            'info': {'ovn_lbs': ovn_lbs, 'ip': 'ip', 'port': '80'}})
+        self.assertEqual([
+            mock.call(ovn_lb.name, {
+                'type': ovn_const.REQ_TYPE_HM_UPDATE_EVENT,
+                'info': {'ovn_lbs': [ovn_lb], 'ip': 'ip', 'port': '80'}})
+            for ovn_lb in ovn_lbs], self.submit.mock_calls)
+
+    def test_every_request_type_has_a_place(self):
+        with mock.patch.object(self.helper, '_find_ovn_lb_by_pool_id',
+                               return_value=('key', None)):
+            for req_type in self.helper._lb_request_func_maps:
+                self.helper.add_request({'type': req_type, 'info': {
+                    'id': 'id', 'pool_id': 'pool', 'ovn_lbs': [],
+                    'loadbalancer_id': 'lb', 'ovn_lb': mock.Mock()}})
+
+    def test_one_worker_is_one_queue(self):
+        ovn_conf.cfg.CONF.set_override('request_workers', 1, group='ovn')
+        self.addCleanup(ovn_conf.cfg.CONF.clear_override,
+                        'request_workers', group='ovn')
+        self.helper = self._helper()
+        self.assertEqual(1, self.count)
+        for req_type, info in (
+                (ovn_const.REQ_TYPE_LB_CREATE, {'id': 'lb'}),
+                (ovn_const.REQ_TYPE_LB_CREATE_LRP_ASSOC, {}),
+                (ovn_const.REQ_TYPE_HM_UPDATE_EVENT, {'ovn_lbs': [1, 2]})):
+            self.assertEqual('all', self._key(req_type, info))
+        self.assertEqual({}, self.helper._new_pools)
+
+
+class TestHmPortRaces(ovn_base.TestOvnOctaviaBase):
+    """Two load balancers with members on one subnet."""
+
+    SUBNET = 'subnet'
+
+    def setUp(self):
+        super().setUp()
+        ovn_conf.register_opts()
+        self.helper = ovn_helper.OvnProviderHelper()
+        self.addCleanup(self.helper.shutdown)
+        self.ports, self.users = {}, set()
+        self.created = 0
+        for name, fake in (('_neutron_find_port', self._find),
+                           ('_neutron_list_ports', self._list),
+                           ('_create_hm_port', self._create),
+                           ('delete_port', self._delete),
+                           ('_get_member_lsp', self._lsp),
+                           ('_update_ip_port_mappings', self._map)):
+            mock.patch.object(self.helper, name, side_effect=fake).start()
+        mock.patch.object(clients, 'get_neutron_client').start()
+        in_use = self.helper.ovn_nbdb_api.ls_has_health_check_source
+        in_use.return_value.execute.side_effect = self._in_use
+
+    def _pause(self, result=None):
+        time.sleep(0.002)
+        return result
+
+    def _find(self, *args, **kwargs):
+        return self._pause(next(iter(self.ports.values()), None))
+
+    def _list(self, *args, **kwargs):
+        return self._pause([
+            mock.Mock(id=port_id, network_id='net', fixed_ips=port[
+                'fixed_ips']) for port_id, port in self.ports.items()])
+
+    def _create(self, *args):
+        self._pause()
+        self.created += 1
+        port = {'fixed_ips': [{'subnet_id': self.SUBNET,
+                               'ip_address': f'10.0.0.{self.created}'}]}
+        self.ports[self.created] = port
+        return port
+
+    def _delete(self, port_id):
+        self._pause()
+        self.ports.pop(port_id, None)
+
+    def _lsp(self, *args):
+        return mock.Mock(external_ids={
+            ovn_const.OVN_NETWORK_NAME_EXT_ID_KEY: 'neutron-net'})
+
+    def _map(self, ovn_lb, ip, lsp, source, *args, **kwargs):
+        self._pause()
+        self.users.add((ovn_lb.name, source))
+
+    def _in_use(self, **kwargs):
+        return self._pause(bool(self.users))
+
+    def _lb(self, name):
+        ovn_lb = mock.Mock(external_ids={
+            'pool_p': f'member_{name}_10.0.0.10:80_{self.SUBNET}'})
+        ovn_lb.name = name
+        return ovn_lb
+
+    def _together(self, *calls):
+        with futures.ThreadPoolExecutor(len(calls)) as pool:
+            for future in [pool.submit(*call) for call in calls]:
+                future.result()
+
+    def test_both_arrive(self):
+        self._together(*(
+            (self.helper._update_hm_member, self._lb(name), 'pool_p',
+             '10.0.0.10') for name in ('one', 'two', 'three')))
+        self.assertEqual(1, self.created)
+        self.assertEqual(3, len(self.users))
+
+    def test_one_arrives_as_the_last_leaves(self):
+        for _ in range(10):
+            self.ports.clear()
+            self.users.clear()
+            self._create()
+            self._together(
+                (self.helper._clean_up_hm_port, self.SUBNET),
+                (self.helper._update_hm_member, self._lb('new'), 'pool_p',
+                 '10.0.0.10'))
+            addresses = {port['fixed_ips'][0]['ip_address']
+                         for port in self.ports.values()}
+            self.assertEqual({('new', ip) for ip in addresses}, self.users)
+            self.assertEqual(1, len(addresses))

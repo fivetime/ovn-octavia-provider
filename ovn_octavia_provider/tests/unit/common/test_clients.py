@@ -11,6 +11,8 @@
 #    License for the specific language governing permissions and limitations
 #    under the License.
 #
+from concurrent import futures
+import time
 from unittest import mock
 
 from keystoneauth1 import exceptions as ks_exceptions
@@ -21,6 +23,17 @@ from oslotest import base
 
 from ovn_octavia_provider.common import clients
 from ovn_octavia_provider.common import config
+
+
+class TestSingleton(base.BaseTestCase):
+    def test_threads_get_the_same_one(self):
+        class Slow(metaclass=clients.Singleton):
+            def __init__(self):
+                time.sleep(0.05)
+
+        with futures.ThreadPoolExecutor(4) as pool:
+            made = [pool.submit(Slow) for _ in range(4)]
+        self.assertEqual(1, len({id(future.result()) for future in made}))
 
 
 class TestKeystoneSession(base.BaseTestCase):

@@ -1,0 +1,9 @@
+---
+features:
+  - |
+    The requests of different load balancers are now handled side by side, by
+    as many threads per process as the new option ``[ovn] request_workers``
+    says, 4 by default. Those of one load balancer still run one by one, in
+    the order they came. Before, a request that had to wait, for Neutron or
+    for Octavia to accept its status, held up every other load balancer of
+    the process. With ``request_workers = 1`` that is still so.
