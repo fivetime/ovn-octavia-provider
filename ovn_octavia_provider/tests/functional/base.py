@@ -89,8 +89,15 @@ class TestOvnOctaviaBase(base.TestOVNFunctionalBase,
         subnet.gateway_ip = None
         return subnet
 
-    def _mock_ports(self, **kwargs):
-        return self._local_port_cache['ports']
+    def _mock_ports(self, network_id=None, fixed_ips=None, **kwargs):
+        ports = self._local_port_cache['ports']
+        if network_id:
+            ports = [port for port in ports if port.network_id == network_id]
+        if fixed_ips:
+            address = fixed_ips.partition('ip_address=')[2]
+            ports = [port for port in ports if address in [
+                ip['ip_address'] for ip in port.fixed_ips]]
+        return ports
 
     def _mock_get_port(self, port_id):
         for port in self._local_port_cache['ports']:
@@ -447,7 +454,8 @@ class TestOvnOctaviaBase(base.TestOVNFunctionalBase,
         name = '%s%s' % (ovn_const.LB_VIP_PORT_PREFIX,
                          lb_data['model'].loadbalancer_id)
         self.driver.update_port(
-            self.context, net_info[0][3], {'port': {'name': name}})
+            self.context, net_info[0][3], {'port': {
+                'name': name, 'device_owner': ovn_const.OVN_LB_VIP_PORT}})
 
         if lb_data['model'].admin_state_up:
             expected_status = {
@@ -511,7 +519,8 @@ class TestOvnOctaviaBase(base.TestOVNFunctionalBase,
         name = '%s%s' % (ovn_const.LB_VIP_PORT_PREFIX,
                          lb_data['model'].loadbalancer_id)
         self.driver.update_port(
-            self.context, port_id, {'port': {'name': name}})
+            self.context, port_id, {'port': {
+                'name': name, 'device_owner': ovn_const.OVN_LB_VIP_PORT}})
 
         if additional_vips:
             for index, add_vip in enumerate(additional_vips, start=1):
@@ -520,7 +529,9 @@ class TestOvnOctaviaBase(base.TestOVNFunctionalBase,
                     index,
                     lb_data['model'].loadbalancer_id)
                 self.driver.update_port(
-                    self.context, add_vip['port_id'], {'port': {'name': name}})
+                    self.context, add_vip['port_id'], {'port': {
+                        'name': name,
+                        'device_owner': ovn_const.OVN_LB_VIP_PORT}})
 
         if lb_data['model'].admin_state_up:
             expected_status = {

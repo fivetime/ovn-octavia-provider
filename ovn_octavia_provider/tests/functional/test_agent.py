@@ -13,12 +13,10 @@
 #    License for the specific language governing permissions and limitations
 #    under the License.
 
-import atexit
 import multiprocessing as mp
 
 from neutron.common import utils as n_utils  # noqa: N530
 from oslo_utils import uuidutils
-from ovsdbapp.backend.ovs_idl import connection
 
 from ovn_octavia_provider import agent as ovn_agent
 from ovn_octavia_provider.common import config as ovn_config
@@ -41,16 +39,15 @@ class TestOvnOctaviaProviderAgent(ovn_base.TestOvnOctaviaBase):
         # we can initialize this IDL here instead spawning
         # another process.
         ovn_config.register_opts()
-        da_helper = ovn_helper.OvnProviderHelper()
-        events = [ovn_event.LogicalRouterPortEvent(da_helper),
-                  ovn_event.LogicalSwitchPortUpdateEvent(da_helper)]
-        ovn_nb_idl_for_events = impl_idl_ovn.OvnNbIdlForLb(
-            event_lock_name='func_test')
-        ovn_nb_idl_for_events.notify_handler.watch_events(events)
-        c = connection.Connection(ovn_nb_idl_for_events,
-                                  ovn_config.get_ovn_ovsdb_timeout())
-        ovn_nbdb_api = impl_idl_ovn.OvsdbNbOvnIdl(c)
-        atexit.register(ovn_nbdb_api.ovsdb_connection.stop)
+        event_lock = impl_idl_ovn.OvnNbIdlForEventLock('func_test')
+        event_lock.start()
+        self.addCleanup(event_lock.stop)
+        da_helper = ovn_helper.OvnProviderHelper(event_lock=event_lock,
+                                                 start=False)
+        da_helper.nb_idl.notify_handler.watch_events([
+            ovn_event.LogicalRouterPortEvent(da_helper),
+            ovn_event.LogicalSwitchPortUpdateEvent(da_helper)])
+        da_helper.start()
 
     def _test_lrp_event_handler(self, cascade=False):
         # Create Network N1 on router R1 and LBA on N1

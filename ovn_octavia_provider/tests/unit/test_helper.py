@@ -143,6 +143,8 @@ class TestOvnProviderHelper(ovn_base.TestOvnOctaviaBase):
             ovn_const.OVN_MEMBER_STATUS_KEY: '{}'}
         self.helper.ovn_nbdb_api.db_find.return_value.\
             execute.return_value = [self.ovn_lb]
+        self.helper.ovn_nbdb_api.lrp_find_by_network.return_value.\
+            execute.return_value = []
         self.helper.ovn_nbdb_api.lb_find_by_health_monitor.return_value.\
             execute.return_value = []
         self.helper.ovn_nbdb_api.lbhc_find_by_health_monitor.return_value.\
@@ -255,7 +257,7 @@ class TestOvnProviderHelper(ovn_base.TestOvnOctaviaBase):
         pool_key = 'pool_%s' % self.pool_id
         self.ovn_lb.external_ids[pool_key] = self.member_line
         with mock.patch.object(ovn_helper.OvnProviderHelper,
-                               '_get_member_lsp'):
+                               '_get_member_port'):
             self.assertEqual(self.helper._update_hm_member(
                 self. ovn_lb, pool_key, '10.0.0.4'), constants.ERROR)
 
@@ -270,7 +272,7 @@ class TestOvnProviderHelper(ovn_base.TestOvnOctaviaBase):
         ensure_hm_port.return_value = hm_port
         pool_key = 'pool_%s' % self.pool_id
         with mock.patch.object(ovn_helper.OvnProviderHelper,
-                               '_get_member_lsp'):
+                               '_get_member_port'):
             self.assertEqual(self.helper._update_hm_member(
                 self.ovn_lb, pool_key, self.member_address), constants.ONLINE)
 
@@ -279,7 +281,7 @@ class TestOvnProviderHelper(ovn_base.TestOvnOctaviaBase):
         ensure_hm_port.return_value = None
         pool_key = 'pool_%s' % self.pool_id
         with mock.patch.object(ovn_helper.OvnProviderHelper,
-                               '_get_member_lsp'):
+                               '_get_member_port'):
             self.assertIsNone(
                 self.helper._update_hm_member(self.ovn_lb,
                                               pool_key,
@@ -287,7 +289,7 @@ class TestOvnProviderHelper(ovn_base.TestOvnOctaviaBase):
 
     @mock.patch.object(ovn_helper.OvnProviderHelper,
                        '_update_ip_port_mappings')
-    @mock.patch.object(ovn_helper.OvnProviderHelper, '_get_member_lsp')
+    @mock.patch.object(ovn_helper.OvnProviderHelper, '_get_member_port')
     @mock.patch.object(ovn_helper.OvnProviderHelper, '_ensure_hm_ovn_port')
     def test__update_hm_member_names_the_leaving_member(
             self, ensure_hm_port, get_lsp, update_ipm):
@@ -957,6 +959,7 @@ class TestOvnProviderHelper(ovn_base.TestOvnOctaviaBase):
 
     @mock.patch('ovn_octavia_provider.common.clients.get_neutron_client')
     def test_lb_create_disabled(self, net_cli):
+        net_cli.return_value.get_subnet.return_value.cidr = '10.22.33.0/24'
         self.lb['admin_state_up'] = False
         net_cli.return_value.ports.return_value = self.ports
         status = self.helper.lb_create(self.lb)
@@ -975,6 +978,7 @@ class TestOvnProviderHelper(ovn_base.TestOvnOctaviaBase):
 
     @mock.patch('ovn_octavia_provider.common.clients.get_neutron_client')
     def test_lb_create_enabled(self, net_cli):
+        net_cli.return_value.get_subnet.return_value.cidr = '10.22.33.0/24'
         self.lb['admin_state_up'] = True
         net_cli.return_value.ports.return_value = self.ports
         status = self.helper.lb_create(self.lb)
@@ -993,6 +997,7 @@ class TestOvnProviderHelper(ovn_base.TestOvnOctaviaBase):
 
     @mock.patch('ovn_octavia_provider.common.clients.get_neutron_client')
     def test_lb_create_with_additional_vips(self, net_cli):
+        net_cli.return_value.get_subnet.return_value.cidr = '10.22.33.0/24'
         self.lb['admin_state_up'] = True
         self.lb['additional_vips'] = self.additional_vips
         net_cli.return_value.ports.return_value = self.ports
@@ -1115,7 +1120,7 @@ class TestOvnProviderHelper(ovn_base.TestOvnOctaviaBase):
     def test_lb_create_selection_fields_not_supported_algo(self, net_cli):
         self.lb['admin_state_up'] = True
         net_cli.return_value.ports.return_value = self.ports
-        net_cli.return_value.get_subnet.return_value = mock.MagicMock()
+        net_cli.return_value.get_subnet.return_value.cidr = '10.22.33.0/24'
         self.pool['lb_algoritm'] = 'foo'
         status = self.helper.lb_create(self.lb)
         self.assertEqual(status['loadbalancers'][0]['provisioning_status'],
@@ -1140,6 +1145,7 @@ class TestOvnProviderHelper(ovn_base.TestOvnOctaviaBase):
            to the same loadbalancer and we need to add
            additional OVN lb with the same name.
         """
+        net_cli.return_value.get_subnet.return_value.cidr = '10.22.33.0/24'
         self.lb['admin_state_up'] = True
         self.lb['protocol'] = protocol
         self.lb[ovn_const.LB_EXT_IDS_LR_REF_KEY] = 'foo'
@@ -3139,6 +3145,7 @@ class TestOvnProviderHelper(ovn_base.TestOvnOctaviaBase):
 
     @mock.patch('ovn_octavia_provider.common.clients.get_neutron_client')
     def test_member_sync_new_member(self, net_cli):
+        net_cli.return_value.get_subnet.return_value.cidr = '10.22.33.0/24'
         pool_key = 'pool_' + self.pool_id
         self.ovn_lb.external_ids.update({
             pool_key: ''})
@@ -3833,171 +3840,6 @@ class TestOvnProviderHelper(ovn_base.TestOvnOctaviaBase):
             ('listener', '123'),
             self.helper._extract_listener_key_value('listener:123'))
 
-    def test__find_lrs_of_ls(self):
-        lsp = fakes.FakeOvsdbRow.create_one_ovsdb_row(
-            attrs={
-                'external_ids': {
-                    ovn_const.OVN_ROUTER_NAME_EXT_ID_KEY: 'router1',
-                    'neutron:cidrs': '10.10.10.1/24',
-                    ovn_const.OVN_DEVICE_OWNER_EXT_ID_KEY:
-                        n_const.DEVICE_OWNER_ROUTER_INTF},
-                'type': 'router',
-                'options': {
-                    'router-port': 'lrp-foo-name'},
-            })
-        lsp2 = fakes.FakeOvsdbRow.create_one_ovsdb_row(
-            attrs={
-                'external_ids': {
-                    ovn_const.OVN_ROUTER_NAME_EXT_ID_KEY: 'router2',
-                    'neutron:cidrs': '10.10.10.2/24',
-                    ovn_const.OVN_DEVICE_OWNER_EXT_ID_KEY:
-                        n_const.DEVICE_OWNER_ROUTER_INTF},
-                'type': 'router',
-                'options': {
-                    'router-port': 'lrp-bar-name'},
-            })
-        lrp = fakes.FakeOvsdbRow.create_one_ovsdb_row(
-            attrs={
-                'name': 'lrp-foo-name',
-            })
-        lr = fakes.FakeOVNRouter.create_one_router(
-            attrs={
-                'name': 'router1',
-                'ports': [lrp]})
-        lrp2 = fakes.FakeOvsdbRow.create_one_ovsdb_row(
-            attrs={
-                'name': 'lrp-foo-name2',
-            })
-        lr2 = fakes.FakeOVNRouter.create_one_router(
-            attrs={
-                'name': 'router2',
-                'ports': [lrp2]})
-        ls = fakes.FakeOvsdbRow.create_one_ovsdb_row(
-            attrs={'ports': [lsp2, lsp]})
-
-        (self.helper.ovn_nbdb_api.get_lrs.return_value.
-            execute.return_value) = [lr2, lr]
-        returned_lr = self.helper._find_lrs_of_ls(ls, '10.10.10.0/24')
-        self.assertListEqual([lr], returned_lr)
-
-    def test__find_lrs_of_ls_multiple_address_ipv4(self):
-        lsp = fakes.FakeOvsdbRow.create_one_ovsdb_row(
-            attrs={
-                'external_ids': {
-                    ovn_const.OVN_ROUTER_NAME_EXT_ID_KEY: 'router1',
-                    'neutron:cidrs': (
-                        '10.10.10.1/24 10.10.20.1/24'
-                    ),
-                    ovn_const.OVN_DEVICE_OWNER_EXT_ID_KEY:
-                        n_const.DEVICE_OWNER_ROUTER_INTF},
-                'type': 'router',
-                'options': {
-                    'router-port': 'lrp-foo-name'},
-            })
-        lrp = fakes.FakeOvsdbRow.create_one_ovsdb_row(
-            attrs={
-                'name': 'lrp-foo-name',
-            })
-        lr = fakes.FakeOVNRouter.create_one_router(
-            attrs={
-                'name': 'router1',
-                'ports': [lrp]})
-
-        ls = fakes.FakeOvsdbRow.create_one_ovsdb_row(
-            attrs={'ports': [lsp]})
-
-        (self.helper.ovn_nbdb_api.get_lrs.return_value.
-            execute.return_value) = [lr]
-        returned_lr = self.helper._find_lrs_of_ls(ls, '10.10.20.0/24')
-        self.assertListEqual([lr], returned_lr)
-
-    def test__find_lrs_of_ls_multiple_lrps(self):
-        lsp1 = fakes.FakeOvsdbRow.create_one_ovsdb_row(
-            attrs={
-                'external_ids': {
-                    ovn_const.OVN_ROUTER_NAME_EXT_ID_KEY: 'router1',
-                    'neutron:cidrs': (
-                        '10.10.10.1/24 10.10.20.1/24'
-                    ),
-                    ovn_const.OVN_DEVICE_OWNER_EXT_ID_KEY:
-                        n_const.DEVICE_OWNER_ROUTER_INTF},
-                'type': 'router',
-                'options': {
-                    'router-port': 'lrp-foo-name'},
-            })
-        lsp2 = fakes.FakeOvsdbRow.create_one_ovsdb_row(
-            attrs={
-                'external_ids': {
-                    ovn_const.OVN_ROUTER_NAME_EXT_ID_KEY: 'router2',
-                    'neutron:cidrs': (
-                        '10.10.20.250/24'
-                    ),
-                    ovn_const.OVN_DEVICE_OWNER_EXT_ID_KEY:
-                        n_const.DEVICE_OWNER_ROUTER_INTF},
-                'type': 'router',
-                'options': {
-                    'router-port': 'lrp-bar-name'},
-            })
-        lrp1 = fakes.FakeOvsdbRow.create_one_ovsdb_row(
-            attrs={
-                'name': 'lrp-foo-name',
-            })
-        lrp2 = fakes.FakeOvsdbRow.create_one_ovsdb_row(
-            attrs={
-                'name': 'lrp-bar-name',
-            })
-        lr1 = fakes.FakeOVNRouter.create_one_router(
-            attrs={
-                'name': 'router1',
-                'ports': [lrp1]
-            })
-        lr2 = fakes.FakeOVNRouter.create_one_router(
-            attrs={
-                'name': 'router2',
-                'ports': [lrp2]
-            })
-
-        ls = fakes.FakeOvsdbRow.create_one_ovsdb_row(
-            attrs={'ports': [lsp1, lsp2]})
-
-        (self.helper.ovn_nbdb_api.get_lrs.return_value.
-            execute.return_value) = [lr1, lr2]
-        returned_lr = self.helper._find_lrs_of_ls(ls, '10.10.20.0/24')
-        self.assertCountEqual([lr2, lr1], returned_lr)
-
-    def test__find_lrs_of_ls_multiple_address_ipv6(self):
-        lsp = fakes.FakeOvsdbRow.create_one_ovsdb_row(
-            attrs={
-                'external_ids': {
-                    ovn_const.OVN_ROUTER_NAME_EXT_ID_KEY: 'router1',
-                    'neutron:cidrs': (
-                        'fd61:5fe4:978c:a334:0:3eff:24ab:f816/64 '
-                        'fd8b:8a01:ab1d:0:f816:3eff:fe3d:24ab/64'
-                    ),
-                    ovn_const.OVN_DEVICE_OWNER_EXT_ID_KEY:
-                        n_const.DEVICE_OWNER_ROUTER_INTF},
-                'type': 'router',
-                'options': {
-                    'router-port': 'lrp-foo-name'},
-            })
-        lrp = fakes.FakeOvsdbRow.create_one_ovsdb_row(
-            attrs={
-                'name': 'lrp-foo-name',
-            })
-        lr = fakes.FakeOVNRouter.create_one_router(
-            attrs={
-                'name': 'router1',
-                'ports': [lrp]})
-
-        ls = fakes.FakeOvsdbRow.create_one_ovsdb_row(
-            attrs={'ports': [lsp]})
-
-        (self.helper.ovn_nbdb_api.get_lrs.return_value.
-            execute.return_value) = [lr]
-        returned_lr = self.helper._find_lrs_of_ls(
-            ls, 'fd61:5fe4:978c:a334::/64')
-        self.assertListEqual([lr], returned_lr)
-
     def test__find_lrs_of_ls_no_lrs(self):
         lsp = fakes.FakeOvsdbRow.create_one_ovsdb_row(
             attrs={
@@ -4027,31 +3869,6 @@ class TestOvnProviderHelper(ovn_base.TestOvnOctaviaBase):
             execute.return_value) = []
         returned_lr = self.helper._find_lrs_of_ls(ls, '10.10.10.0/24')
         self.assertListEqual(returned_lr, [])
-
-    def test__find_lrs_of_ls_gw_port_id(self):
-        lsp = fakes.FakeOvsdbRow.create_one_ovsdb_row(
-            attrs={
-                'external_ids': {
-                    ovn_const.OVN_ROUTER_NAME_EXT_ID_KEY: 'router1',
-                    ovn_const.OVN_DEVICE_OWNER_EXT_ID_KEY:
-                        n_const.DEVICE_OWNER_ROUTER_INTF},
-                'type': 'router',
-                'options': {
-                    'router-port': 'lrp-lrp-foo-name'}
-            })
-        lr = fakes.FakeOVNRouter.create_one_router(
-            attrs={
-                'name': 'router1',
-                'ports': [],
-                'external_ids': {
-                    'neutron:gw_port_id': 'lrp-foo-name'}})
-        ls = fakes.FakeOvsdbRow.create_one_ovsdb_row(
-            attrs={'ports': [lsp]})
-
-        (self.helper.ovn_nbdb_api.get_lrs.return_value.
-            execute.return_value) = [lr]
-        returned_lr = self.helper._find_lrs_of_ls(ls)
-        self.assertListEqual([lr], returned_lr)
 
     def test__find_lrs_of_ls_no_lrp_name(self):
         lsp = fakes.FakeOvsdbRow.create_one_ovsdb_row(
@@ -5068,7 +4885,9 @@ class TestOvnProviderHelper(ovn_base.TestOvnOctaviaBase):
         self.helper.ovn_nbdb_api.db_clear.assert_not_called()
 
     def test_get_lsp(self):
-        self.helper.ovn_nbdb_api.lookup.side_effect = [idlutils.RowNotFound]
+        # Neither the port nor its switch.
+        self.helper.ovn_nbdb_api.lookup.side_effect = idlutils.RowNotFound
+        self.helper.ovn_nbdb_api.ls_ports.side_effect = idlutils.RowNotFound
         port_id = '664224ab-a7c4-4918-8d81-0712947eb600'
         network_id = 'c75cb020-f789-432e-b50e-89a20e5e463d'
         with mock.patch.object(ovn_helper, 'LOG') as m_l:
@@ -5078,33 +4897,31 @@ class TestOvnProviderHelper(ovn_base.TestOvnOctaviaBase):
                 f'Logical Switch neutron-{network_id} not found.')
 
     def test_get_lsp_port_not_found(self):
-        self.helper.ovn_nbdb_api.lookup.return_value = mock.MagicMock(ports=[])
+        self.helper.ovn_nbdb_api.lookup.side_effect = idlutils.RowNotFound
+        self.helper.ovn_nbdb_api.ls_ports.return_value = []
         port_id = '664224ab-a7c4-4918-8d81-0712947eb600'
         network_id = 'c75cb020-f789-432e-b50e-89a20e5e463d'
         self.assertIsNone(self.helper.get_lsp(port_id=port_id,
                                               network_id=network_id))
 
     def test_get_lsp_port_found(self):
-        port_id = '664224ab-a7c4-4918-8d81-0712947eb600'
-        network_id = 'c75cb020-f789-432e-b50e-89a20e5e463d'
         port = mock.MagicMock()
-        port.name = port_id
-        self.helper.ovn_nbdb_api.lookup.return_value = mock.MagicMock(
-            ports=[port])
-        self.assertEqual(self.helper.get_lsp(
-            port_id=port_id, network_id=network_id), port)
+        self.helper.ovn_nbdb_api.lookup.return_value = port
+        self.assertIs(port, self.helper.get_lsp(port_id='vip',
+                                                network_id='net'))
+        self.helper.ovn_nbdb_api.lookup.assert_called_once_with(
+            'Logical_Switch_Port', 'vip')
+        self.helper.ovn_nbdb_api.ls_ports.assert_not_called()
 
-    def test_get_lsp_port_found_many_ports(self):
-        port_id = '664224ab-a7c4-4918-8d81-0712947eb600'
-        network_id = 'c75cb020-f789-432e-b50e-89a20e5e463d'
-        port = mock.MagicMock()
-        port.name = port_id
-        port2 = mock.MagicMock()
-        port2.name = 'foo'
-        self.helper.ovn_nbdb_api.lookup.return_value = mock.MagicMock(
-            ports=[port2, port])
-        self.assertEqual(self.helper.get_lsp(
-            port_id=port_id, network_id=network_id), port)
+    def test_get_lsp_port_made_by_the_user(self):
+        self.helper.ovn_nbdb_api.lookup.side_effect = idlutils.RowNotFound
+        self.helper.ovn_nbdb_api.ls_ports.return_value = [
+            {'name': 'foo', 'external_ids': {}},
+            {'name': 'vip', 'external_ids': {'a': 'b'}}]
+        port = self.helper.get_lsp(port_id='vip', network_id='net')
+        self.assertEqual(('vip', {'a': 'b'}), (port.name, port.external_ids))
+        self.helper.ovn_nbdb_api.ls_ports.assert_called_once_with(
+            'neutron-net', ['name', 'external_ids'])
 
     @mock.patch('ovn_octavia_provider.helper.OvnProviderHelper.'
                 '_find_ovn_lbs')
@@ -5312,30 +5129,11 @@ class TestOvnProviderHelper(ovn_base.TestOvnOctaviaBase):
         self.helper.ovn_nbdb_api.db_clear.assert_not_called()
 
     @mock.patch('ovn_octavia_provider.common.clients.get_neutron_client')
-    def test_handle_member_dvr_lb_fip_no_ls_ports(self, net_cli):
-        lb = mock.MagicMock()
-        member = {
-            'id': self.member_id,
-            'subnet_id': self.member_subnet_id,
-            'pool_id': self.pool_id,
-            'action': ovn_const.REQ_INFO_MEMBER_ADDED}
-        external_ids = {
-            'neutron:vip_fip': '11.11.11.11'}
-        lb.external_ids = external_ids
-        self.mock_find_lb_pool_key.return_value = lb
-        fake_ls = fakes.FakeOvsdbRow.create_one_ovsdb_row(
-            attrs={
-                'external_ids': {},
-                'ports': {}})
-        self.helper.ovn_nbdb_api.lookup.return_value = fake_ls
-        self.helper.handle_member_dvr([member])
-        self.helper.ovn_nbdb_api.db_clear.assert_not_called()
-
-    @mock.patch('ovn_octavia_provider.common.clients.get_neutron_client')
     def test_handle_member_dvr_lb_fip_no_subnet(self, net_cli):
         lb = mock.MagicMock()
         member = {
             'id': self.member_id,
+            'address': self.member_address,
             'subnet_id': self.member_subnet_id,
             'pool_id': self.pool_id,
             'action': ovn_const.REQ_INFO_MEMBER_ADDED}
@@ -5346,79 +5144,62 @@ class TestOvnProviderHelper(ovn_base.TestOvnOctaviaBase):
         net_cli.return_value.get_subnet.side_effect = [
             openstack.exceptions.ResourceNotFound]
         self.helper.handle_member_dvr([member])
-        self.helper.ovn_nbdb_api.db_clear.assert_not_called()
+        net_cli.return_value.ips.assert_not_called()
+        self.helper.ovn_nbdb_api.nat_centralize.assert_not_called()
 
     @mock.patch('ovn_octavia_provider.common.clients.get_neutron_client')
-    def test_handle_member_dvr_lb_fip_no_ls(self, net_cli):
-        lb = mock.MagicMock()
-        member = {
-            'id': self.member_id,
-            'subnet_id': self.member_subnet_id,
-            'pool_id': self.pool_id,
-            'action': ovn_const.REQ_INFO_MEMBER_ADDED}
-        external_ids = {
-            'neutron:vip_fip': '11.11.11.11'}
-        lb.external_ids = external_ids
-        self.mock_find_lb_pool_key.return_value = lb
-        self.helper.ovn_nbdb_api.lookup.side_effect = [idlutils.RowNotFound]
-        self.helper.handle_member_dvr([member])
-        self.helper.ovn_nbdb_api.db_clear.assert_not_called()
+    def test_handle_member_dvr_no_member_port_or_fip(self, net_cli):
+        self.mock_find_lb_pool_key.return_value = mock.MagicMock(
+            external_ids={ovn_const.LB_EXT_IDS_VIP_FIP_KEY: '11.11.11.11'})
+        net_cli.return_value.ips.return_value = []
+        for ports in ([], [_Row(id='member-port')]):
+            net_cli.return_value.ports.return_value = ports
+            self.helper.handle_member_dvr([{
+                'id': self.member_id, 'address': self.member_address,
+                'subnet_id': self.member_subnet_id, 'pool_id': self.pool_id,
+                'action': ovn_const.REQ_INFO_MEMBER_ADDED}])
+        net_cli.return_value.ips.assert_called_once_with(
+            port_id='member-port')
+        self.helper.ovn_nbdb_api.nat_centralize.assert_not_called()
 
     def _test_handle_member_dvr_lb_fip(
             self, net_cli, action=ovn_const.REQ_INFO_MEMBER_ADDED):
-        lb = mock.MagicMock()
-        fake_port = fakes.FakePort.create_one_port(
-            attrs={'allowed_address_pairs': ''})
-        member = {
-            'id': self.member_id,
-            'address': fake_port['fixed_ips'][0]['ip_address'],
-            'pool_id': self.pool_id,
-            'subnet_id': fake_port['fixed_ips'][0]['subnet_id'],
-            'action': action}
-        member_subnet = fakes.FakeSubnet.create_one_subnet()
-        member_subnet.update({'id': self.member_subnet_id})
-        member_subnet.update({'network_id': 'foo'})
-        net_cli.return_value.get_subnet.return_value = member_subnet
-        fake_lsp = fakes.FakeOVNPort.from_neutron_port(
-            fake_port)
-        fake_ls = fakes.FakeOvsdbRow.create_one_ovsdb_row(
-            attrs={
-                'external_ids': {},
-                'name': 'foo',
-                'ports': [fake_lsp]})
-        self.helper.ovn_nbdb_api.lookup.return_value = fake_ls
-        fake_nat = fakes.FakeOvsdbRow.create_one_ovsdb_row(
-            attrs={
-                'external_ip': '22.22.22.22',
-                'external_ids': {
-                    ovn_const.OVN_FIP_EXT_ID_KEY: 'fip_id'}})
-        fip_info = {'description': 'bar'}
-        net_cli.return_value.get_ip.return_value = fip_info
-        self.helper.ovn_nbdb_api.db_find_rows.return_value. \
-            execute.return_value = [fake_nat]
-        external_ids = {
-            ovn_const.LB_EXT_IDS_VIP_FIP_KEY: '11.11.11.11'}
-        lb.external_ids = external_ids
-        self.mock_find_lb_pool_key.return_value = lb
-        self.helper.handle_member_dvr([member])
+        neutron = net_cli.return_value
+        neutron.get_subnet.return_value = _Row(network_id='foo')
+        neutron.ports.return_value = iter([_Row(id='member-port')])
+        # The port may have one for each of its addresses.
+        neutron.ips.return_value = iter([
+            _Row(id='other', fixed_ip_address='10.0.0.99', router_id='r',
+                 floating_ip_address='22.22.22.21'),
+            _Row(id='fip_id', fixed_ip_address='10.0.0.10', router_id='r',
+                 floating_ip_address='22.22.22.22')])
+        neutron.get_ip.return_value = {'description': 'bar'}
+        self.helper.ovn_nbdb_api.lr_nats.return_value = [
+            {'_uuid': 'snat', 'external_ids': {}},
+            {'_uuid': 'nat-other',
+             'external_ids': {ovn_const.OVN_FIP_EXT_ID_KEY: 'other'}},
+            {'_uuid': 'nat',
+             'external_ids': {ovn_const.OVN_FIP_EXT_ID_KEY: 'fip_id'}}]
+        self.mock_find_lb_pool_key.return_value = mock.MagicMock(
+            external_ids={ovn_const.LB_EXT_IDS_VIP_FIP_KEY: '11.11.11.11'})
+        self.helper.handle_member_dvr([{
+            'id': self.member_id, 'address': '10.0.0.10',
+            'pool_id': self.pool_id, 'subnet_id': 'subnet',
+            'action': action}])
 
+        neutron.ports.assert_called_once_with(
+            network_id='foo', fixed_ips='ip_address=10.0.0.10')
+        neutron.ips.assert_called_once_with(port_id='member-port')
         if action == ovn_const.REQ_INFO_MEMBER_ADDED:
-            calls = [
-                mock.call.lookup('Logical_Switch', 'neutron-foo'),
-                mock.call.db_find_rows('NAT', ('external_ids', '=', {
-                    ovn_const.OVN_FIP_PORT_EXT_ID_KEY: fake_lsp.name})),
-                mock.ANY,
-                mock.call.db_clear('NAT', fake_nat.uuid, 'external_mac'),
-                mock.ANY,
-                mock.call.db_clear('NAT', fake_nat.uuid, 'logical_port'),
-                mock.ANY]
-            self.helper.ovn_nbdb_api.assert_has_calls(calls)
+            self.helper.ovn_nbdb_api.lr_nats.assert_called_once_with(
+                'neutron-r', ['external_ids'])
+            self.helper.ovn_nbdb_api.nat_centralize.assert_called_once_with(
+                'nat')
         else:
-            (net_cli.return_value.get_ip.
-             assert_called_once_with('fip_id'))
-            (net_cli.return_value.update_ip.
-             assert_called_once_with('fip_id', description='bar'))
-            self.helper.ovn_nbdb_api.db_clear.assert_not_called()
+            neutron.get_ip.assert_called_once_with('fip_id')
+            neutron.update_ip.assert_called_once_with('fip_id',
+                                                      description='bar')
+            self.helper.ovn_nbdb_api.nat_centralize.assert_not_called()
 
     @mock.patch('ovn_octavia_provider.common.clients.get_neutron_client')
     def test_handle_member_dvr_lb_fip_member_added(self, net_cli):
@@ -6213,13 +5994,9 @@ class TestOvnProviderHelper(ovn_base.TestOvnOctaviaBase):
         self.ovn_hm_lb.external_ids[pool_key] = member_line
         folbpi.return_value = (pool_key, self.ovn_hm_lb)
         net_cli.return_value.get_subnet.return_value = fake_subnet
-        net_cli.return_value.ports.return_value = iter(())
-        fake_lsp = fakes.FakeOVNPort.from_neutron_port(fake_port)
-        fake_ls = fakes.FakeOvsdbRow.create_one_ovsdb_row(
-            attrs={
-                'external_ids': {},
-                'ports': [fake_lsp]})
-        self.helper.ovn_nbdb_api.lookup.return_value = fake_ls
+        # The port of the member, and none for the checks.
+        net_cli.return_value.ports.side_effect = lambda **kwargs: iter(
+            [fake_port] if 'fixed_ips' in kwargs else [])
         status = self.helper.hm_create(self.health_monitor)
         self.assertEqual(status['healthmonitors'][0]['provisioning_status'],
                          constants.ERROR)
@@ -6247,12 +6024,8 @@ class TestOvnProviderHelper(ovn_base.TestOvnOctaviaBase):
         self.ovn_hm_lb.external_ids[pool_key] = member_line
         folbpi.return_value = (pool_key, self.ovn_hm_lb)
         net_cli.return_value.get_subnet.return_value = fake_subnet
-        fake_lsp = fakes.FakeOVNPort.from_neutron_port(fake_port)
-        fake_ls = fakes.FakeOvsdbRow.create_one_ovsdb_row(
-            attrs={
-                'external_ids': {},
-                'ports': [fake_lsp]})
-        self.helper.ovn_nbdb_api.lookup.return_value = fake_ls
+        net_cli.return_value.ports.side_effect = (
+            lambda **kwargs: iter([fake_port]))
         status = self.helper.hm_create(self.health_monitor)
         self.assertEqual(status['healthmonitors'][0]['provisioning_status'],
                          constants.ERROR)
@@ -9485,9 +9258,10 @@ class TestUnreachableMembers(ovn_base.TestOvnOctaviaBase):
                     self.MEMBER_ID, self.MEMBER),
                 ovn_const.OVN_MEMBER_STATUS_KEY: jsonutils.dumps(
                     {self.MEMBER_ID: constants.ONLINE})})
-        self.vip_switch = _Row(uuid='ls-a', ports=[
-            _Row(name=self.VIP_PORT, addresses=['fa:16:3e:00:00:01 '
-                                                '192.168.241.10'])])
+        self.vip_switch = _Row(uuid='ls-a')
+        self.switch_ports = [{'addresses': 'fa:16:3e:00:00:01 '
+                                           '192.168.241.10'}]
+        self.nb.ls_ports.return_value = self.switch_ports
         self.rows = {}
 
     def lookup(self, table, name):
@@ -9505,6 +9279,7 @@ class TestUnreachableMembers(ovn_base.TestOvnOctaviaBase):
         self.rows = {
             'Logical_Router': {'neutron-r': router},
             'Logical_Switch_Port': {self.VIP_PORT: _Row(external_ids={
+                ovn_const.OVN_PORT_CIDR_EXT_ID_KEY: '192.168.241.10/24',
                 ovn_const.OVN_NETWORK_NAME_EXT_ID_KEY: 'neutron-net-a'})},
             'Logical_Switch': (
                 {'neutron-net-a': self.vip_switch} if vip_switch else {})}
@@ -9544,10 +9319,18 @@ class TestUnreachableMembers(ovn_base.TestOvnOctaviaBase):
         self.assertEqual(constants.ONLINE, self.reported())
 
     def test_a_member_on_the_vips_own_switch_needs_no_router(self):
-        self.vip_switch.ports.append(
-            _Row(name='m', addresses=['fa:16:3e:00:00:02 %s' % self.MEMBER]))
+        self.switch_ports.append(
+            {'addresses': {'router', 'fa:16:3e:00:00:02 %s' % self.MEMBER}})
         self.topology(on_router=False)
         self.assertEqual(constants.ONLINE, self.reported())
+        self.nb.ls_ports.assert_called_once_with('ls-a', ['addresses'])
+
+    def test_a_member_in_the_subnet_of_the_vip_reads_no_ports(self):
+        self.lb.external_ids['pool_%s' % self.POOL] = (
+            'member_%s_192.168.241.77:80_subnet-a' % self.MEMBER_ID)
+        self.topology(on_router=False)
+        self.assertEqual(constants.ONLINE, self.reported())
+        self.nb.ls_ports.assert_not_called()
 
     def test_a_router_the_lb_has_left_does_not_count(self):
         # lr_ref is only a hint; the router itself says what is on it.
@@ -9744,19 +9527,15 @@ class TestUnreachableMembers(ovn_base.TestOvnOctaviaBase):
         self.lb.external_ids[ovn_const.OVN_MEMBER_STATUS_KEY] = (
             jsonutils.dumps({self.MEMBER_ID: constants.ONLINE,
                              other: constants.ONLINE}))
-        self.vip_switch.ports.append(
-            _Row(name='m', addresses=['fa:16:3e:00:00:02 %s' % self.MEMBER]))
+        self.switch_ports.append(
+            {'addresses': {'router', 'fa:16:3e:00:00:02 %s' % self.MEMBER}})
         self.topology(on_router=False)
-        parse = ovn_helper.utils.remove_macs_from_lsp_addresses
-        with mock.patch.object(ovn_helper.utils,
-                               'remove_macs_from_lsp_addresses',
-                               wraps=parse) as parse:
-            withheld = self.helper._withhold_unreachable(
-                self.lb, {self.MEMBER_ID: constants.ONLINE,
-                          other: constants.ONLINE})
+        withheld = self.helper._withhold_unreachable(
+            self.lb, {self.MEMBER_ID: constants.ONLINE,
+                      other: constants.ONLINE})
         self.assertEqual({self.MEMBER_ID: constants.ONLINE,
                           other: constants.ERROR}, withheld)
-        self.assertEqual(len(self.vip_switch.ports), parse.call_count)
+        self.nb.ls_ports.assert_called_once_with('ls-a', ['addresses'])
 
     def test_members_on_the_routers_networks_read_no_switch(self):
         self.topology(router_networks=['192.168.242.1/24'])
@@ -9793,11 +9572,13 @@ class TestDetachingAMemberNetwork(ovn_base.TestOvnOctaviaBase):
         self.addCleanup(mock.patch.stopall)
         self.lb = self.load_balancer({ovn_const.LB_EXT_IDS_VIP_PORT_ID_KEY:
                                       self.VIP_PORT})
-        self.vip_switch = _Row(name='neutron-net-a',
-                               ports=[_Row(name=self.VIP_PORT)])
         self.member_switch = _Row(name='neutron-net-b', uuid='ls-b',
-                                  load_balancer=[self.lb], ports=[])
-        self.switches = {'neutron-net-a': self.vip_switch}
+                                  load_balancer=[self.lb])
+        self.vip_ports = {self.VIP_PORT: 'neutron-net-a'}
+        self.neutron = mock.patch.object(
+            clients, 'get_neutron_client').start().return_value
+        self.neutron.get_port.side_effect = (
+            openstack.exceptions.ResourceNotFound)
         self.nb.lookup.side_effect = self.lookup
         self.router = _Row(name='neutron-r', uuid=uuidutils.generate_uuid(),
                            load_balancer=[self.lb],
@@ -9817,9 +9598,11 @@ class TestDetachingAMemberNetwork(ovn_base.TestOvnOctaviaBase):
                         ovn_const.OVN_NETWORK_NAME_EXT_ID_KEY: network})
 
     def lookup(self, table, name):
-        if name not in self.switches:
+        self.assertEqual('Logical_Switch_Port', table)
+        if name not in self.vip_ports:
             raise idlutils.RowNotFound(table=table, col='name', match=name)
-        return self.switches[name]
+        return _Row(external_ids={
+            ovn_const.OVN_NETWORK_NAME_EXT_ID_KEY: self.vip_ports[name]})
 
     def detach(self, network):
         self.helper.lb_delete_lrp_assoc(
@@ -9842,11 +9625,8 @@ class TestDetachingAMemberNetwork(ovn_base.TestOvnOctaviaBase):
                               jsonutils.dumps({'neutron-net-a': 1})}))
 
     def test_detaching_the_vip_network_itself_still_removes_it(self):
-        vip_network = _Row(name='neutron-net-a', load_balancer=[self.lb],
-                           ports=[_Row(name=self.VIP_PORT)])
+        vip_network = _Row(name='neutron-net-a', load_balancer=[self.lb])
         self.router.ports = [self.router_port('net-b', '10.0.1.1/24')]
-        self.switches = {'neutron-net-b': _Row(name='neutron-net-b',
-                                               ports=[])}
         self.detach(vip_network)
         self.lr_assoc.assert_called_once_with(self.lb, self.router,
                                               delete=True)
@@ -9860,6 +9640,22 @@ class TestDetachingAMemberNetwork(ovn_base.TestOvnOctaviaBase):
         self.router.load_balancer = [self.lb]
         self.detach(self.member_switch)
         self.lr_assoc.assert_not_called()
+
+    def test_a_vip_port_the_user_made_keeps_it_too(self):
+        # The copy of OVN has no such port; Neutron is asked once.
+        self.vip_ports = {}
+        self.neutron.get_port.side_effect = None
+        self.neutron.get_port.return_value = _Row(network_id='net-a')
+        self.detach(self.member_switch)
+        self.detach(self.member_switch)
+        self.lr_assoc.assert_not_called()
+        self.neutron.get_port.assert_called_once_with(self.VIP_PORT)
+
+    def test_a_vip_port_that_is_gone_keeps_nothing(self):
+        self.vip_ports = {}
+        self.detach(self.member_switch)
+        self.lr_assoc.assert_called_once_with(self.lb, self.router,
+                                              delete=True)
 
     def test_unreadable_topology_leaves_the_removal_as_it_was(self):
         self.nb.lookup.side_effect = RuntimeError('idl gone')
@@ -9885,8 +9681,7 @@ class TestDetachingAMemberNetwork(ovn_base.TestOvnOctaviaBase):
         self.lb.external_ids[ovn_const.LB_EXT_IDS_LS_REFS_KEY] = (
             jsonutils.dumps({'neutron-net-a': 2}))
         vip_network = _Row(name='neutron-net-a', uuid='ls-a',
-                           load_balancer=[self.lb],
-                           ports=[_Row(name=self.VIP_PORT)])
+                           load_balancer=[self.lb])
         self.detach(vip_network)
         self.assert_nothing_left()
 
@@ -10167,7 +9962,7 @@ class TestHmPortRaces(ovn_base.TestOvnOctaviaBase):
         for name, fake in (('_neutron_list_ports', self._list),
                            ('_create_hm_port', self._create),
                            ('delete_port', self._delete),
-                           ('_get_member_lsp', self._lsp),
+                           ('_get_member_port', self._member_port),
                            ('_update_ip_port_mappings', self._map)):
             mock.patch.object(self.helper, name, side_effect=fake).start()
         mock.patch.object(clients, 'get_neutron_client').start()
@@ -10195,9 +9990,8 @@ class TestHmPortRaces(ovn_base.TestOvnOctaviaBase):
         self._pause()
         self.ports.pop(port_id, None)
 
-    def _lsp(self, *args):
-        return mock.Mock(external_ids={
-            ovn_const.OVN_NETWORK_NAME_EXT_ID_KEY: 'neutron-net'})
+    def _member_port(self, *args):
+        return _Port(id='lsp', network_id='net', project_id='p')
 
     def _map(self, ovn_lb, ip, lsp, source, *args, **kwargs):
         self._pause()
@@ -10299,7 +10093,7 @@ class TestHmPortAge(ovn_base.TestOvnOctaviaBase):
         self.assertEqual(2, self.timer.call_count)
 
 
-class TestFindLrFromLsp(ovn_base.TestOvnOctaviaBase):
+class TestFindLrsOfLs(ovn_base.TestOvnOctaviaBase):
 
     def setUp(self):
         super().setUp()
@@ -10307,50 +10101,119 @@ class TestFindLrFromLsp(ovn_base.TestOvnOctaviaBase):
         self.helper = ovn_helper.OvnProviderHelper()
         self.addCleanup(self.helper.shutdown)
         self.api = self.helper.ovn_nbdb_api = mock.MagicMock()
-        self.lrp = fakes.FakeOvsdbRow.create_one_ovsdb_row(attrs={
-            'name': 'lrp-1', 'external_ids': {
-                ovn_const.OVN_ROUTER_NAME_EXT_ID_KEY: 'r1'}})
-        self.lr = fakes.FakeOVNRouter.create_one_router(
-            attrs={'name': 'neutron-r1', 'ports': [self.lrp],
-                   'external_ids': {}})
-        self.rows = {('Logical_Router_Port', 'lrp-1'): self.lrp,
-                     ('Logical_Router', 'neutron-r1'): self.lr}
+        self.ls = _Row(name='neutron-net')
+        self.routers, self.lrps = {}, []
         self.api.lookup.side_effect = self._lookup
-        self.api.get_lrs.return_value.execute.return_value = [self.lr]
-        self.lsp = mock.Mock(options={'router-port': 'lrp-1'})
+        self.api.lrp_find_by_network.return_value.execute.return_value = (
+            self.lrps)
 
     def _lookup(self, table, name):
+        self.assertEqual('Logical_Router', table)
         try:
-            return self.rows[(table, name)]
+            return self.routers[name]
         except KeyError:
             raise idlutils.RowNotFound(table=table, col='name', match=name)
 
-    def test_named_on_the_port(self):
-        self.assertIs(self.lr, self.helper._find_lr_from_lsp(self.lsp))
-        self.api.get_lrs.assert_not_called()
+    def _interface(self, router, *networks, exists=True):
+        self.lrps.append(_Row(
+            name=f'lrp-{router}', networks=list(networks), external_ids={
+                ovn_const.OVN_ROUTER_NAME_EXT_ID_KEY: f'neutron-{router}'}))
+        if exists:
+            return self.routers.setdefault(f'neutron-{router}', _Row())
 
-    def test_gateway_port(self):
-        self.lr.ports = []
-        self.lr.external_ids = {ovn_const.OVN_GW_PORT_EXT_ID_KEY: '1'}
-        self.rows[('Logical_Router_Port', 'lrp-1')] = self.lrp
-        self.assertIs(self.lr, self.helper._find_lr_from_lsp(self.lsp))
-        self.api.get_lrs.assert_not_called()
+    def test_every_subnet(self):
+        one = self._interface('r1', '10.10.10.1/24')
+        self._interface('r1', '10.10.20.1/24')
+        two = self._interface('r2', '10.10.20.250/24')
+        self.assertCountEqual([one, two],
+                              self.helper._find_lrs_of_ls(self.ls))
+        self.api.lrp_find_by_network.assert_called_once_with('neutron-net')
 
-    def test_not_named_is_searched_for(self):
-        self.lrp.external_ids = {}
-        self.assertIs(self.lr, self.helper._find_lr_from_lsp(self.lsp))
-        self.api.get_lrs.assert_called_once_with()
+    def test_one_subnet(self):
+        one = self._interface('r1', '10.10.10.1/24', '10.10.20.1/24')
+        self._interface('r2', '10.10.10.2/24')
+        self.assertEqual([one], self.helper._find_lrs_of_ls(
+            self.ls, '10.10.20.0/24'))
 
-    def test_named_router_without_the_port_is_searched_for(self):
-        other = fakes.FakeOvsdbRow.create_one_ovsdb_row(attrs={'name': 'x'})
-        named = fakes.FakeOVNRouter.create_one_router(
-            attrs={'name': 'neutron-r1', 'ports': [other],
-                   'external_ids': {}})
-        self.rows[('Logical_Router', 'neutron-r1')] = named
-        self.assertIs(self.lr, self.helper._find_lr_from_lsp(self.lsp))
-        self.api.get_lrs.assert_called_once_with()
+    def test_one_subnet_ipv6(self):
+        one = self._interface('r1',
+                              'fd61:5fe4:978c:a334:0:3eff:24ab:f816/64',
+                              'fd8b:8a01:ab1d:0:f816:3eff:fe3d:24ab/64')
+        self.assertEqual([one], self.helper._find_lrs_of_ls(
+            self.ls, 'fd61:5fe4:978c:a334::/64'))
+        self.assertEqual([], self.helper._find_lrs_of_ls(
+            self.ls, 'fd61:5fe4:978c:a335::/64'))
 
-    def test_port_not_found(self):
-        del self.rows[('Logical_Router_Port', 'lrp-1')]
-        self.api.get_lrs.return_value.execute.return_value = []
-        self.assertIsNone(self.helper._find_lr_from_lsp(self.lsp))
+    def test_router_gone(self):
+        self._interface('r1', '10.10.10.1/24', exists=False)
+        self._interface('r2', '10.10.10.2/24').external_ids = {}
+        self.lrps[1].external_ids = {}
+        self.assertEqual([], self.helper._find_lrs_of_ls(self.ls))
+
+
+class TestSettled(ovn_base.TestOvnOctaviaBase):
+    """What has nothing to do of the rows found at the start."""
+
+    def setUp(self):
+        super().setUp()
+        ovn_conf.register_opts()
+        self.helper = ovn_helper.OvnProviderHelper()
+        self.addCleanup(self.helper.shutdown)
+        self.router, self.network = _Row(), _Row()
+        self.info = mock.patch.object(
+            self.helper, '_get_nw_router_info_on_interface_event',
+            return_value=(self.router, self.network)).start()
+
+    def settled(self, router, network, gateway=False):
+        for row, lbs in ((self.router, router), (self.network, network)):
+            row._data = {'load_balancer': _Row(values=dict.fromkeys(lbs))}
+        return self.helper.settled(_Row(
+            _table=_Row(name='Logical_Router_Port'), external_ids={
+                ovn_const.OVN_ROUTER_IS_EXT_GW: str(gateway)}))
+
+    def test_interface(self):
+        self.assertTrue(self.settled([], []))
+        self.assertTrue(self.settled(['a', 'b'], ['b', 'a']))
+        self.assertFalse(self.settled(['a'], []))
+        self.assertFalse(self.settled([], ['a']))
+
+    def test_gateway(self):
+        # Those of the router do not go on its external network.
+        self.assertTrue(self.settled(['a'], [], gateway=True))
+        self.assertFalse(self.settled(['a'], ['b'], gateway=True))
+
+    def test_port_not_of_neutron(self):
+        self.info.side_effect = idlutils.RowNotFound
+        self.assertTrue(self.settled(['a'], []))
+
+    def test_load_balancer(self):
+        def settled(statuses, **pools):
+            return self.helper.settled(_Row(
+                _table=_Row(name='Load_Balancer'), name='lb', external_ids={
+                    ovn_const.OVN_MEMBER_STATUS_KEY: statuses, **pools}))
+        one = {'pool_1': 'member_m-1_10.0.0.1:80_s'}
+        self.assertTrue(settled(None))
+        self.assertTrue(settled('{"m-1": "ERROR"}', **one))
+        self.assertFalse(settled('{"m-2": "ERROR"}', **one))
+        self.assertFalse(settled('', **one))
+        self.assertFalse(settled(
+            '{"m-1": "ONLINE"}', pool_2='member_m-2_10.0.0.1:80_s', **one))
+
+    def test_the_rest_is_not(self):
+        self.assertFalse(self.helper.settled(
+            _Row(_table=_Row(name='Service_Monitor'))))
+
+
+class TestStart(ovn_base.TestOvnOctaviaBase):
+
+    def test_nothing_is_loaded_before(self):
+        ovn_conf.register_opts()
+        lock = mock.Mock()
+        helper = ovn_helper.OvnProviderHelper(event_lock=lock, start=False)
+        self.addCleanup(helper.shutdown)
+        self.mock_ovn_nb_idl.assert_called_once_with(event_lock=lock,
+                                                     notifier=True)
+        self.mock_ovsdb_nb_idl.assert_not_called()
+        helper.start()
+        self.assertIs(self.mock_ovsdb_nb_idl.return_value,
+                      helper.ovn_nbdb_api)

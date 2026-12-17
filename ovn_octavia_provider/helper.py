@@ -16,6 +16,7 @@ import atexit
 import copy
 import re
 import threading
+import types
 
 import netaddr
 from neutron_lib import constants as n_const
@@ -43,6 +44,7 @@ from ovn_octavia_provider.common import config as ovn_conf
 from ovn_octavia_provider.common import constants as ovn_const
 from ovn_octavia_provider.common import utils
 from ovn_octavia_provider.i18n import _
+from ovn_octavia_provider.ovsdb import direct
 from ovn_octavia_provider.ovsdb import impl_idl_ovn
 from ovn_octavia_provider import workers
 
@@ -54,12 +56,14 @@ LOG = logging.getLogger(__name__)
 class _VipReach:
     """What a load balancer's VIPs can deliver traffic to.
 
-    The networks are what its routers route; the switch addresses, read
-    only when a member is on none of them, are what its VIP switches
-    hold. Built once per report, asked about once per member.
+    The networks are what its routers route and the subnets of its VIPs;
+    the switch addresses, read from the server only when a member is on
+    none of them, are what its VIP switches hold. Built once per report,
+    asked about once per member.
     """
 
-    def __init__(self, networks, switches):
+    def __init__(self, api, networks, switches):
+        self._api = api
         self._networks = netaddr.IPSet(networks)
         self._switches = switches
         self._addresses = None
@@ -69,15 +73,16 @@ class _VipReach:
             return True
         if self._addresses is None:
             self._addresses = {
-                found for ls in self._switches for lsp in ls.ports
+                found for ls in self._switches
+                for lsp in self._api.ls_ports(ls.uuid, ['addresses'])
                 for found in utils.remove_macs_from_lsp_addresses(
-                    lsp.addresses)}
+                    direct.as_set(lsp['addresses']))}
         return address in self._addresses
 
 
 class OvnProviderHelper():
 
-    def __init__(self, notifier=True):
+    def __init__(self, notifier=True, event_lock=None, start=True):
         self._workers = workers.OrderedWorkers(
             self._handle_request, ovn_conf.get_request_workers())
         # The load balancers of the pools about to be created.
@@ -88,12 +93,23 @@ class OvnProviderHelper():
         # Subnets whose port was too new to delete, to be checked again.
         self._hm_port_retries = set()
         self._hm_port_retry_lock = threading.Lock()
+        # The switches of the VIP ports the copy of OVN does not have, which
+        # are those a user made.
+        self._vip_port_switches = {}
         self._octavia_driver_lib = o_driver_lib.DriverLibrary()
         ovsdb_monitor.check_and_set_ssl_files('OVN_Northbound')
         self._init_lb_actions()
 
-        i = impl_idl_ovn.OvnNbIdlForLb(notifier=notifier)
-        c = connection.Connection(i, ovn_conf.get_ovn_ovsdb_timeout())
+        self.nb_idl = impl_idl_ovn.OvnNbIdlForLb(event_lock=event_lock,
+                                                 notifier=notifier)
+        self.ovn_nbdb_api = None
+        if start:
+            self.start()
+
+    def start(self):
+        """Load the content of OVN, then take requests."""
+        c = connection.Connection(self.nb_idl,
+                                  ovn_conf.get_ovn_ovsdb_timeout())
         self.ovn_nbdb_api = impl_idl_ovn.OvsdbNbOvnIdl(c)
         atexit.register(self.ovn_nbdb_api.ovsdb_connection.stop)
 
@@ -432,30 +448,44 @@ class OvnProviderHelper():
         """
         if not lbs or switches is None:
             return set()
-        try:
-            ports = set()
-            for name in switches:
-                try:
-                    ls = self.ovn_nbdb_api.lookup('Logical_Switch', name)
-                except idlutils.RowNotFound:
-                    continue
-                ports.update(lsp.name for lsp in ls.ports)
-        except Exception:
-            LOG.debug('Could not read the switches %s', sorted(switches),
-                      exc_info=True)
-            return set()
         kept = set()
         for lb in lbs:
-            vip_ports = {lb.external_ids.get(
-                ovn_const.LB_EXT_IDS_VIP_PORT_ID_KEY)}
-            additional = lb.external_ids.get(
-                ovn_const.LB_EXT_IDS_ADDIT_VIP_PORT_ID_KEY)
-            if additional:
-                vip_ports.update(additional.split(','))
-            vip_ports.discard(None)
-            if vip_ports & ports:
-                kept.add(lb)
+            try:
+                if any(self._vip_port_switch(port) in switches
+                       for port in self._vip_port_ids(lb)):
+                    kept.add(lb)
+            except Exception:
+                LOG.debug('Could not find the switch of the VIP of load '
+                          'balancer %s', lb.name, exc_info=True)
         return kept
+
+    @staticmethod
+    def _vip_port_ids(ovn_lb):
+        ports = {ovn_lb.external_ids.get(ovn_const.LB_EXT_IDS_VIP_PORT_ID_KEY)}
+        ports.update(ovn_lb.external_ids.get(
+            ovn_const.LB_EXT_IDS_ADDIT_VIP_PORT_ID_KEY, '').split(','))
+        return ports - {None, ''}
+
+    def _vip_port_switch(self, port_id):
+        """The name of the logical switch of a VIP port, None if unknown."""
+        try:
+            name = self.ovn_nbdb_api.lookup(
+                'Logical_Switch_Port', port_id).external_ids.get(
+                    ovn_const.OVN_NETWORK_NAME_EXT_ID_KEY)
+            if name:
+                return utils.ovn_name(name)
+        except idlutils.RowNotFound:
+            pass
+        # A port never moves to another network.
+        name = self._vip_port_switches.get(port_id)
+        if not name:
+            try:
+                name = utils.ovn_name(
+                    clients.get_neutron_client().get_port(port_id).network_id)
+            except openstack.exceptions.ResourceNotFound:
+                return None
+            self._vip_port_switches[port_id] = name
+        return name
 
     def lb_create_lrp_assoc_handler(self, row):
         try:
@@ -470,6 +500,40 @@ class OvnProviderHelper():
                                 ovn_const.OVN_ROUTER_IS_EXT_GW))}
         self.add_request({'type': ovn_const.REQ_TYPE_LB_CREATE_LRP_ASSOC,
                           'info': request_info})
+
+    def settled(self, row):
+        """Whether a row found at the start needs nothing done.
+
+        Every one of them is told of as if it were new, and going over all
+        the router ports and load balancers keeps the requests waiting.
+        """
+        if row._table.name == 'Logical_Router_Port':
+            return self._lrp_settled(row)
+        if row._table.name == 'Load_Balancer':
+            return self._members_have_status(row)
+        return False
+
+    def _members_have_status(self, ovn_lb):
+        stored = self._stored_member_statuses(ovn_lb)
+        return all(member_id in stored
+                   for key, value in ovn_lb.external_ids.items()
+                   if key.startswith(ovn_const.LB_EXT_IDS_POOL_PREFIX)
+                   for _ip, _port, _subnet, member_id in
+                   self._extract_member_info(value))
+
+    def _lrp_settled(self, row):
+        try:
+            router, network = self._get_nw_router_info_on_interface_event(row)
+        except idlutils.RowNotFound:
+            return True
+        # The references alone: the rows they are to take most of the time.
+        router_lb, network_lb = (
+            found._data['load_balancer'].values.keys()
+            for found in (router, network))
+        if strutils.bool_from_string(
+                row.external_ids.get(ovn_const.OVN_ROUTER_IS_EXT_GW)):
+            return network_lb <= router_lb
+        return network_lb == router_lb
 
     def lb_create_lrp_assoc(self, info):
         router_lb = set(info['router'].load_balancer)
@@ -1472,60 +1536,23 @@ class OvnProviderHelper():
         return ls
 
     def _find_lrs_of_ls(self, ovn_ls, subnet_cidr=None):
-        lsp_router_ports = []
-        for port in ovn_ls.ports or []:
-            if (port.type == 'router' and
-                    port.external_ids.get(
-                        ovn_const.OVN_DEVICE_OWNER_EXT_ID_KEY) ==
-                    n_const.DEVICE_OWNER_ROUTER_INTF):
-                if subnet_cidr:
-                    for port_cidr in port.external_ids[
-                            ovn_const.OVN_PORT_CIDR_EXT_ID_KEY].split():
-                        port_cidr = netaddr.IPNetwork(port_cidr).cidr
-                        if port_cidr == netaddr.IPNetwork(subnet_cidr).cidr:
-                            break
-                    else:
-                        continue
-                lsp_router_ports.append(port)
-        # Avoiding duplicated routers while using routers
-        # with multiple gateway ports
+        """The routers with an interface on the switch, or on that subnet."""
+        if subnet_cidr:
+            subnet_cidr = netaddr.IPNetwork(subnet_cidr).cidr
         result = set()
-        for lsp in lsp_router_ports:
-            lr = self._find_lr_from_lsp(lsp)
-            if lr:
-                result.add(lr)
+        for lrp in self.ovn_nbdb_api.lrp_find_by_network(
+                ovn_ls.name).execute(check_error=True):
+            if subnet_cidr and all(
+                    netaddr.IPNetwork(cidr).cidr != subnet_cidr
+                    for cidr in lrp.networks):
+                continue
+            try:
+                result.add(self.ovn_nbdb_api.lookup(
+                    'Logical_Router', utils.ovn_name(lrp.external_ids[
+                        ovn_const.OVN_ROUTER_NAME_EXT_ID_KEY])))
+            except (idlutils.RowNotFound, KeyError):
+                LOG.debug('Router of port %s not found', lrp.name)
         return list(result)
-
-    def _find_lr_from_lsp(self, lsp_router_port):
-        lrp_name = lsp_router_port.options.get('router-port')
-        if not lrp_name:
-            return
-
-        # Neutron names the router on its port, which spares reading every
-        # router and its ports; the scan below is for a port it did not.
-        try:
-            lrp = self.ovn_nbdb_api.lookup('Logical_Router_Port', lrp_name)
-            lr = self.ovn_nbdb_api.lookup(
-                'Logical_Router', utils.ovn_name(lrp.external_ids[
-                    ovn_const.OVN_ROUTER_NAME_EXT_ID_KEY]))
-        except (idlutils.RowNotFound, KeyError):
-            lr = None
-        if lr is not None and (
-                any(port.uuid == lrp.uuid for port in lr.ports) or
-                utils.ovn_lrouter_port_name(lr.external_ids.get(
-                    ovn_const.OVN_GW_PORT_EXT_ID_KEY)) == lrp_name):
-            return lr
-
-        lrs = self.ovn_nbdb_api.get_lrs().execute(check_error=True)
-        for lr in lrs:
-            for lrp in lr.ports:
-                if lrp.name == lrp_name:
-                    return lr
-            # Handles networks with only gateway port in the router
-            if (utils.ovn_lrouter_port_name(
-                    lr.external_ids.get(ovn_const.OVN_GW_PORT_EXT_ID_KEY)) ==
-                    lrp_name):
-                return lr
 
     def _get_listener_key(self, listener_id, is_enabled=True):
         listener_key = ovn_const.LB_EXT_IDS_LISTENER_PREFIX + str(listener_id)
@@ -3572,39 +3599,16 @@ class OvnProviderHelper():
 
             # Find out if member has FIP assigned.
             neutron_client = clients.get_neutron_client()
-            try:
-                subnet = neutron_client.get_subnet(member['subnet_id'])
-                ls_name = utils.ovn_name(subnet.network_id)
-            except openstack.exceptions.ResourceNotFound:
-                LOG.exception('Subnet %s not found while trying to '
-                              'fetch its data.', member['subnet_id'])
-                return
-
-            try:
-                ls = self.ovn_nbdb_api.lookup('Logical_Switch', ls_name)
-            except idlutils.RowNotFound:
-                LOG.warning("Logical Switch %s not found. "
-                            "Cannot verify member FIP configuration.",
-                            ls_name)
-                return
-
-            fip = None
-            f = utils.remove_macs_from_lsp_addresses
-            for port in ls.ports:
-                if member['address'] in f(port.addresses):
-                    # We found particular port
-                    fip = self.ovn_nbdb_api.db_find_rows(
-                        'NAT', ('external_ids', '=', {
-                            ovn_const.OVN_FIP_PORT_EXT_ID_KEY: port.name})
-                    ).execute(check_error=True)
-                    fip = fip[0] if fip else fip
-                    break
-
-            if not fip:
+            port = self._get_member_port(member['address'],
+                                         member['subnet_id'])
+            fips = list(neutron_client.ips(port_id=port.id)) if port else []
+            if not fips:
                 LOG.debug('Member %s has no FIP assigned. '
                           'There is no need to modify its NAT.',
                           member['id'])
                 return
+            fip = next((ip for ip in fips if ip.fixed_ip_address ==
+                        member['address']), fips[0])
 
             if member['action'] == ovn_const.REQ_INFO_MEMBER_ADDED:
                 LOG.info('Member %(member)s is added to Load Balancer %(lb)s '
@@ -3613,11 +3617,8 @@ class OvnProviderHelper():
                          'Deleting external_mac/logical_port from it.',
                          {'member': member['id'],
                           'lb': ovn_lb.uuid,
-                          'fip': fip.external_ip})
-                self.ovn_nbdb_api.db_clear(
-                    'NAT', fip.uuid, 'external_mac').execute(check_error=True)
-                self.ovn_nbdb_api.db_clear(
-                    'NAT', fip.uuid, 'logical_port').execute(check_error=True)
+                          'fip': fip.floating_ip_address})
+                self._centralize_fip(fip)
             else:
                 LOG.info('Member %(member)s is deleted from Load Balancer '
                          '%(lb)s and both have FIP assigned. Member FIP '
@@ -3626,37 +3627,48 @@ class OvnProviderHelper():
                          'recomputation.',
                          {'member': member['id'],
                           'lb': ovn_lb.uuid,
-                          'fip': fip.external_ip})
+                          'fip': fip.floating_ip_address})
                 # NOTE(mjozefcz): We don't know if this env is DVR or not.
                 # We should call neutron API to do 'empty' update of the FIP.
                 # It will bump revision number and do recomputation of the FIP.
                 try:
-                    fip_info = neutron_client.get_ip(
-                        fip.external_ids[ovn_const.OVN_FIP_EXT_ID_KEY])
+                    fip_info = neutron_client.get_ip(fip.id)
                     empty_update = {
                         'description': fip_info['description']}
-                    neutron_client.update_ip(
-                        fip.external_ids[ovn_const.OVN_FIP_EXT_ID_KEY],
-                        **empty_update)
+                    neutron_client.update_ip(fip.id, **empty_update)
                 except openstack.exceptions.ResourceNotFound:
                     LOG.warning('Member %(member)s FIP %(fip)s not found in '
                                 'Neutron. Cannot update it.',
                                 {'member': member['id'],
-                                 'fip': fip.external_ip})
+                                 'fip': fip.floating_ip_address})
+
+    def _centralize_fip(self, fip):
+        for nat in self.ovn_nbdb_api.lr_nats(
+                utils.ovn_name(fip.router_id), ['external_ids']):
+            if nat['external_ids'].get(
+                    ovn_const.OVN_FIP_EXT_ID_KEY) == fip.id:
+                self.ovn_nbdb_api.nat_centralize(nat['_uuid'])
 
     def get_lsp(self, port_id, network_id):
+        try:
+            return self.ovn_nbdb_api.lookup('Logical_Switch_Port', port_id)
+        except idlutils.RowNotFound:
+            # Not one the provider made, so the copy of OVN is without it.
+            pass
         ls_name = utils.ovn_name(network_id)
         try:
-            ls = self.ovn_nbdb_api.lookup('Logical_Switch', ls_name)
+            ports = self.ovn_nbdb_api.ls_ports(ls_name,
+                                               ['name', 'external_ids'])
         except idlutils.RowNotFound:
             LOG.warning(f"Logical Switch {ls_name} not found.")
             return
-        for port in ls.ports:
-            if port_id in port.name:
-                # We found particular port
-                return port
+        for port in ports:
+            if port['name'] == port_id:
+                return types.SimpleNamespace(
+                    name=port['name'], external_ids=port['external_ids'])
 
-    def _get_member_lsp(self, member_ip, member_subnet_id):
+    def _get_member_port(self, member_ip, member_subnet_id):
+        """The Neutron port with the address of a member, None if none."""
         neutron_client = clients.get_neutron_client()
         try:
             member_subnet = neutron_client.get_subnet(member_subnet_id)
@@ -3664,17 +3676,11 @@ class OvnProviderHelper():
             LOG.exception('Subnet %s not found while trying to '
                           'fetch its data.', member_subnet_id)
             return
-        ls_name = utils.ovn_name(member_subnet.network_id)
-        try:
-            ls = self.ovn_nbdb_api.lookup('Logical_Switch', ls_name)
-        except idlutils.RowNotFound:
-            LOG.warning("Logical Switch %s not found.", ls_name)
-            return
-        f = utils.remove_macs_from_lsp_addresses
-        for port in ls.ports:
-            if member_ip in f(port.addresses):
-                # We found particular port
-                return port
+        # Neutron keeps the short form of an IPv6 address.
+        address = str(netaddr.IPAddress(member_ip))
+        return next(iter(self._neutron_list_ports(
+            neutron_client, network_id=member_subnet.network_id,
+            fixed_ips=f'ip_address={address}')), None)
 
     def get_fip_from_vip(self, lb):
         neutron_client = clients.get_neutron_client()
@@ -4075,21 +4081,19 @@ class OvnProviderHelper():
         for mb_ip, mb_port, mb_subnet, mb_id in self._extract_member_info(
                 ovn_lb.external_ids[pool_key]):
             if mb_ip == backend_ip:
-                member_lsp = self._get_member_lsp(mb_ip, mb_subnet)
-                if not member_lsp:
+                member_port = self._get_member_port(mb_ip, mb_subnet)
+                if not member_port:
                     # No port found for the member backend IP, we can determine
                     # that the port doesn't exists or a typo on creation of the
                     # member, anyway put the member inmediatelly as ERROR
-                    LOG.error("Member %(member)s Logical_Switch_Port not "
+                    LOG.error("Member %(member)s port not "
                               "found, when creating a Health Monitor for "
                               "pool %(pool)s.",
                               {'member': mb_ip, 'pool': pool_key})
                     return constants.ERROR
 
-                network_id = member_lsp.external_ids.get(
-                    ovn_const.OVN_NETWORK_NAME_EXT_ID_KEY).split('neutron-')[1]
-                project_id = member_lsp.external_ids.get(
-                    ovn_const.OVN_PROJECT_EXT_ID_KEY)
+                network_id = member_port.network_id
+                project_id = member_port.project_id
                 # Until the mapping names its address, nothing tells that the
                 # port is in use.
                 with self._hm_port_lock(mb_subnet):
@@ -4117,7 +4121,7 @@ class OvnProviderHelper():
                         return None
                     self._update_ip_port_mappings(ovn_lb,
                                                   backend_ip,
-                                                  member_lsp.name,
+                                                  member_port.id,
                                                   hm_source_ip,
                                                   pool_key,
                                                   delete,
@@ -4683,26 +4687,25 @@ class OvnProviderHelper():
                 # every member and so would vouch for none of them.
                 if prefix.prefixlen:
                     networks.append(prefix)
-        vip_ports = {ovn_lb.external_ids.get(
-            ovn_const.LB_EXT_IDS_VIP_PORT_ID_KEY)}
-        additional = ovn_lb.external_ids.get(
-            ovn_const.LB_EXT_IDS_ADDIT_VIP_PORT_ID_KEY)
-        if additional:
-            vip_ports.update(additional.split(','))
-        vip_ports.discard(None)
         switches = {}
-        for port in vip_ports:
+        for port in self._vip_port_ids(ovn_lb):
             try:
-                lsp = api.lookup('Logical_Switch_Port', port)
-                ls = api.lookup('Logical_Switch', lsp.external_ids.get(
-                    ovn_const.OVN_NETWORK_NAME_EXT_ID_KEY, ''))
+                ls = api.lookup('Logical_Switch', self._vip_port_switch(port))
             except (idlutils.RowNotFound, TypeError):
                 continue
             switches[ls.uuid] = ls
+            try:
+                lsp = api.lookup('Logical_Switch_Port', port)
+            except idlutils.RowNotFound:
+                continue
+            # A member ONLINE in the subnet of the VIP is a port beside it.
+            networks.extend(
+                netaddr.IPNetwork(cidr) for cidr in lsp.external_ids.get(
+                    ovn_const.OVN_PORT_CIDR_EXT_ID_KEY, '').split())
         switches = list(switches.values())
         if not networks and not switches:
             return None
-        return _VipReach(networks, switches)
+        return _VipReach(api, networks, switches)
 
     def _unreachable_members(self, ovn_lb, member_statuses):
         """The ONLINE members the VIPs cannot reach; None when unknown.

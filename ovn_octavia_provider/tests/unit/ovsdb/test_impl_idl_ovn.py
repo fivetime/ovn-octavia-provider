@@ -12,6 +12,7 @@
 #    under the License.
 #
 
+import functools
 import os
 from unittest import mock
 import uuid as uuidlib
@@ -41,6 +42,8 @@ class TestOvnNbIdlForLb(base.BaseTestCase):
     def setUp(self):
         super().setUp()
         ovn_config.register_opts()
+        mock.patch.object(impl_idl_ovn.direct, 'transact',
+                          side_effect=impl_idl_ovn.direct.DirectError).start()
         self.mock_gsh = mock.patch.object(
             idlutils, 'get_schema_helper',
             side_effect=lambda x, y: ovs_idl.SchemaHelper(
@@ -53,23 +56,57 @@ class TestOvnNbIdlForLb(base.BaseTestCase):
         self.mock_gsh.assert_called_once_with('foo', 'OVN_Northbound')
 
     def test_setlock(self):
-        with mock.patch.object(impl_idl_ovn.OvnNbIdlForLb,
+        with mock.patch.object(impl_idl_ovn.OvnNbIdlForEventLock,
                                'set_lock') as set_lock:
-            self.idl = impl_idl_ovn.OvnNbIdlForLb(event_lock_name='foo')
+            lock = impl_idl_ovn.OvnNbIdlForEventLock('foo')
         set_lock.assert_called_once_with('foo')
+        self.assertEqual({'NB_Global'}, set(lock.tables))
+        # A connection waiting for a lock commits nothing.
+        self.assertIsNone(self.idl.lock_name)
+
+    def test_every_column_is_in_the_schema(self):
+        for name, columns in impl_idl_ovn.OvnNbIdlForLb.TABLES.items():
+            # The schema here is older than the options of load balancers.
+            absent = {'options'} if name == 'Load_Balancer' else set()
+            self.assertEqual(set(columns) - absent,
+                             set(self.idl.tables[name].columns))
+
+    def _marked(self, reply):
+        with mock.patch.object(impl_idl_ovn.direct, 'transact',
+                               side_effect=reply):
+            idl = impl_idl_ovn.OvnNbIdlForLb()
+        ports = idl.tables['Logical_Switch_Port'].condition_state.latest
+        self.assertIn(ports, ([True], impl_idl_ovn.OvnNbIdlForLb.VIP_PORTS))
+        return ports != [True]
+
+    def test_only_the_vip_ports_once_all_are_marked(self):
+        def ids(*items):
+            return [[{'rows': [{'external_ids': [
+                'map', [list(item) for item in items]]}]}]]
+        key = 'ovn-octavia-provider:maintenance:vip-port-owner'
+        self.assertTrue(self._marked(ids((key, 'done'))))
+        self.assertFalse(self._marked(ids((key, 'started'))))
+        self.assertFalse(self._marked(ids(('other', 'done'))))
+        self.assertFalse(self._marked([[{'rows': []}]]))
+        self.assertFalse(self._marked(impl_idl_ovn.direct.DirectError))
 
 
 class _FedIdl(base.BaseTestCase):
     """A real IDL fed with server updates."""
 
+    NOTIFIER = False
+
     def setUp(self):
         super().setUp()
         ovn_config.register_opts()
+        mock.patch.object(impl_idl_ovn.ovsdb_monitor, 'NO_GC').start()
+        mock.patch.object(impl_idl_ovn.direct, 'transact',
+                          side_effect=impl_idl_ovn.direct.DirectError).start()
         mock.patch.object(
             idlutils, 'get_schema_helper',
             side_effect=lambda x, y: ovs_idl.SchemaHelper(
                 location=schema_files['OVN_Northbound'])).start()
-        self.idl = impl_idl_ovn.OvnNbIdlForLb(notifier=False)
+        self.idl = impl_idl_ovn.OvnNbIdlForLb(notifier=self.NOTIFIER)
         self.lbs = self.idl.tables['Load_Balancer'].rows
 
     def _update(self, table, uuid, change):
@@ -90,19 +127,14 @@ class TestLsHasHealthCheckSource(_FedIdl):
         super().setUp()
         self.index = self.lbs.indexes[impl_idl_ovn.IpPortMappingIndex.NAME]
         self.api = mock.Mock(tables=self.idl.tables)
-        self.api.lookup.side_effect = self._lookup
-        self.ports = {}
-        for switch in ('a', 'b'):
-            self.ports[switch] = self._insert(
-                'Logical_Switch_Port', name=f'member-{switch}')
-            self._insert('Logical_Switch', name=switch, ports=[
-                'uuid', str(self.ports[switch])])
+        self.api.ls_ports.side_effect = self._ls_ports
 
-    def _lookup(self, table, name):
-        for row in self.idl.tables[table].rows.values():
-            if row.name == name:
-                return row
-        raise idlutils.RowNotFound(table=table, col='name', match=name)
+    def _ls_ports(self, switch, columns):
+        self.assertEqual(['name'], columns)
+        if switch not in ('a', 'b'):
+            raise idlutils.RowNotFound(table='Logical_Switch', col='name',
+                                       match=switch)
+        return [{'name': f'other-{switch}'}, {'name': f'member-{switch}'}]
 
     def _insert_lb(self, mappings, monitored=True):
         columns = {'name': 'lb', 'ip_port_mappings': [
@@ -294,6 +326,194 @@ class TestFindByIndex(_FedIdl):
             'lb_find_by_ip_port_mapping', 'lsp:10.0.0.53',
             ('ip_port_mappings', '=', {'10.0.0.10': 'lsp:10.0.0.53'}),
             ('protocol', '=', 'tcp')))
+
+    def test_router_interfaces_of_a_network(self):
+        ports = []
+        for name, network, gateway in (('lrp-1', 'neutron-net-1', 'False'),
+                                       ('lrp-2', 'neutron-net-1', 'False'),
+                                       ('lrp-3', 'neutron-net-2', 'False'),
+                                       ('lrp-4', 'neutron-net-1', 'True')):
+            ports.append(self._insert(
+                'Logical_Router_Port', name=name, external_ids=self._map(
+                    **{'neutron:network_name': network,
+                       'neutron:is_ext_gw': gateway})))
+        self._insert('Logical_Router_Port', name='of-no-one')
+        find = 'lrp_find_by_network'
+        self.assertEqual(set(ports[:2]), self._find(find, 'neutron-net-1'))
+        self._update('Logical_Router_Port', ports[0], {'delete': None})
+        self.assertEqual({ports[1]}, self._find(find, 'neutron-net-1'))
+
+
+class TestRowIndex(base.BaseTestCase):
+
+    def setUp(self):
+        super().setUp()
+
+        class Index(impl_idl_ovn.RowIndex):
+            COLUMN = 'c'
+            values = staticmethod(lambda datum: datum)
+        self.index = Index()
+        self.rows = [mock.Mock(uuid=uuidlib.uuid4(), _data={'c': ['x']})
+                     for _ in range(3)]
+
+    def _found(self):
+        found = self.index.get('x')
+        self.assertIsInstance(found, tuple)
+        self.assertEqual(len(set(found)), len(found))
+        return set(found)
+
+    def test_rows_that_share_a_value(self):
+        self.assertEqual(set(), self._found())
+        expected = set()
+        for row in self.rows:
+            for _ in range(2):
+                self.index.add(row)
+            expected.add(row.uuid)
+            self.assertEqual(expected, self._found())
+        for row in self.rows:
+            for _ in range(2):
+                self.index.remove(row)
+            expected.discard(row.uuid)
+            self.assertEqual(expected, self._found())
+        self.assertEqual({}, self.index._uuids)
+
+    def test_another_row_leaves(self):
+        self.index.add(self.rows[0])
+        self.index.remove(self.rows[1])
+        self.assertEqual({self.rows[0].uuid}, self._found())
+
+
+class TestServerReads(base.BaseTestCase):
+    """What others own is read from the server, by UUID."""
+
+    def setUp(self):
+        super().setUp()
+        ovn_config.register_opts()
+        # That of the copy: the configuration may be another one by then.
+        self.api = mock.Mock(ovsdb_connection=mock.Mock(
+            timeout=5, idl=mock.Mock(conn_string='tcp:192.0.2.1:6641')))
+        self.api.lookup.return_value.uuid = self.parent = uuidlib.uuid4()
+        self.api._read_referenced = functools.partial(
+            impl_idl_ovn.OvsdbNbOvnIdl._read_referenced, self.api)
+        self.sent = []
+        self.answers = []
+        mock.patch.object(impl_idl_ovn.direct, '_exchange',
+                          side_effect=self._exchange).start()
+
+    def _exchange(self, remote, request, watch, timeout):
+        self.assertEqual('tcp:192.0.2.1:6641', remote)
+        self.sent.append(request.params[1:])
+        return mock.Mock(error=None, result=self.answers.pop(0))
+
+    def test_ports_of_a_switch(self):
+        ports = [uuidlib.uuid4(), uuidlib.uuid4()]
+        self.answers = [
+            [{'rows': [{'ports': ['set', [['uuid', str(port)]
+                                          for port in ports]]}]}],
+            # One went meanwhile.
+            [{'rows': [{'name': 'p', 'addresses': ['set', ['m a', 'm b']]}]},
+             {'rows': []}]]
+        self.assertEqual(
+            [{'name': 'p', 'addresses': {'m a', 'm b'}}],
+            impl_idl_ovn.OvsdbNbOvnIdl.ls_ports(
+                self.api, 'neutron-a', ['name', 'addresses']))
+        self.api.lookup.assert_called_once_with('Logical_Switch', 'neutron-a')
+        (first,), then = self.sent
+        self.assertEqual([['_uuid', '==', ['uuid', str(self.parent)]]],
+                         first['where'])
+        self.assertEqual({str(port) for port in ports},
+                         {op['where'][0][2][1] for op in then})
+        self.assertEqual({('Logical_Switch_Port',
+                           ('_uuid', 'name', 'addresses'))},
+                         {(op['table'], tuple(op['columns'])) for op in then})
+
+    def test_a_single_rule_of_a_router(self):
+        nat = uuidlib.uuid4()
+        self.answers = [[{'rows': [{'nat': ['uuid', str(nat)]}]}],
+                        [{'rows': [{'_uuid': ['uuid', str(nat)]}]}]]
+        self.assertEqual([{'_uuid': nat}], impl_idl_ovn.OvsdbNbOvnIdl.lr_nats(
+            self.api, 'neutron-r', ['external_ids']))
+
+    def test_none(self):
+        self.answers = [[{'rows': [{'nat': ['set', []]}]}]]
+        self.assertEqual([], impl_idl_ovn.OvsdbNbOvnIdl.lr_nats(
+            self.api, 'neutron-r', ['external_ids']))
+
+    def test_floating_ip_to_the_gateway(self):
+        self.answers = [[{'count': 1}]]
+        impl_idl_ovn.OvsdbNbOvnIdl.nat_centralize(self.api, self.parent)
+        self.assertEqual([[{
+            'op': 'update', 'table': 'NAT',
+            'where': [['_uuid', '==', ['uuid', str(self.parent)]]],
+            'row': {'external_mac': ['set', []],
+                    'logical_port': ['set', []]}}]], self.sent)
+
+
+class TestReload(_FedIdl):
+    """The events of a database that comes again after a disconnection."""
+
+    NOTIFIER = True
+
+    def setUp(self):
+        super().setUp()
+        self.events = []
+        watched = mock.Mock(table='Logical_Router_Port', priority=20,
+                            events=('create', 'update', 'delete'))
+        watched.matches.side_effect = lambda event, row, old: (
+            row._table.name == watched.table)
+        self.idl.notify_handler.watch_event(watched)
+        mock.patch.object(
+            self.idl.notify_handler.notifications, 'put',
+            side_effect=lambda item: self.events.append(
+                (item[1], item[2].name, getattr(item[3], '_data', None) and
+                 set(item[3]._data)))).start()
+
+    def _reload(self, *rows):
+        self.events.clear()
+        self.idl._Idl__clear()
+        for table, uuid, columns in rows:
+            self._update(table, uuid, {'initial': columns})
+        self.idl.state = self.idl.IDL_S_MONITORING
+        with mock.patch.object(ovs_idl.Idl, 'run'):
+            self.idl.run()
+
+    def test_only_the_difference(self):
+        table = 'Logical_Router_Port'
+        rows = {name: self._insert(table, name=name, networks='10.0.0.1/24')
+                for name in ('same', 'changed', 'gone')}
+        new = uuidlib.uuid4()
+        self._reload(
+            (table, rows['same'], {'name': 'same', 'networks': '10.0.0.1/24'}),
+            (table, rows['changed'],
+             {'name': 'changed', 'networks': '10.0.1.1/24'}),
+            (table, new, {'name': 'new'}))
+        self.assertCountEqual([
+            ('update', 'changed', {'networks'}), ('create', 'new', None),
+            ('delete', 'gone', None)], self.events)
+        # And as ever from there on.
+        self.events.clear()
+        self._update(table, new, {'delete': None})
+        self._insert(table, name='changed')
+        self.assertEqual([('delete', 'new', None),
+                          ('create', 'changed', None)], self.events)
+
+    def test_reloaded_twice(self):
+        # Disconnected again before all of it came.
+        table = 'Logical_Router_Port'
+        gone = self._insert(table, name='gone')
+        kept = self._insert(table, name='kept')
+        self.idl._Idl__clear()
+        self._update(table, gone, {'initial': {'name': 'gone'}})
+        self._reload((table, kept, {'name': 'kept'}))
+        self.assertEqual([('delete', 'gone', None)], self.events)
+
+    def test_the_lock_is_on_another_connection(self):
+        self.idl._event_lock = mock.Mock(is_lock_contended=True)
+        self._insert('Logical_Router_Port', name='a')
+        self.assertEqual([], self.events)
+        self.idl._event_lock.is_lock_contended = False
+        self._insert('Logical_Router_Port', name='b')
+        self.assertEqual([('create', 'b', None)], self.events)
 
 
 class TestServiceMonitorFindByPort(base.BaseTestCase):

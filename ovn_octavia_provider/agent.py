@@ -12,9 +12,9 @@
 #    License for the specific language governing permissions and limitations
 #    under the License.
 
-from oslo_log import log as logging
+from concurrent import futures
 
-from ovsdbapp.backend.ovs_idl import connection
+from oslo_log import log as logging
 
 from ovn_octavia_provider.common import config as ovn_conf
 from ovn_octavia_provider import event as ovn_event
@@ -37,26 +37,36 @@ def OvnProviderAgent(exit_event):
     # was imported, also to cover requirement from
     # OvnProviderHelper and intra references modules
     ovn_conf.register_opts()
-    helper = ovn_helper.OvnProviderHelper()
+
+    # One connection holds the lock for the events of the Northbound, and
+    # another the only copy of it: the requests, the events and the
+    # maintenance all read from that one.
+    event_lock = impl_idl_ovn.OvnNbIdlForEventLock(OVN_EVENT_LOCK_NAME)
+    event_lock.start()
+    helper = ovn_helper.OvnProviderHelper(event_lock=event_lock, start=False)
+    nb_handler = helper.nb_idl.notify_handler
+
     sb_events = [ovn_event.ServiceMonitorUpdateEvent(helper)]
+    sb_idl = impl_idl_ovn.OvnSbIdlForLb(event_lock_name=OVN_EVENT_LOCK_NAME)
+    sb_idl.notify_handler.watch_events(sb_events)
+    sb_idl.notify_handler.hold()
 
-    # The Southbound is read by a Northbound event, so it comes up first.
-    ovn_sb_idl_for_events = impl_idl_ovn.OvnSbIdlForLb(
-        event_lock_name=OVN_EVENT_LOCK_NAME)
-    ovn_sb_idl_for_events.notify_handler.watch_events(sb_events)
-    sb_api = ovn_sb_idl_for_events.start()
-
+    member_status = ovn_event.LoadBalancerMemberStatusEvent(helper,
+                                                            sb_api=None)
     events = [ovn_event.LogicalRouterPortEvent(helper),
               ovn_event.LogicalSwitchPortUpdateEvent(helper),
-              ovn_event.LoadBalancerMemberStatusEvent(helper, sb_api)]
+              member_status]
+    nb_handler.watch_events(events)
+    nb_handler.hold()
 
-    # NOTE(mjozefcz): This API is only for handling OVSDB events!
-    ovn_nb_idl_for_events = impl_idl_ovn.OvnNbIdlForLb(
-        event_lock_name=OVN_EVENT_LOCK_NAME)
-    ovn_nb_idl_for_events.notify_handler.watch_events(events)
-    c = connection.Connection(ovn_nb_idl_for_events,
-                              ovn_conf.get_ovn_ovsdb_timeout())
-    c.start()
+    # Together, as much of it is waiting for the servers. The events of each
+    # database read the other one, so they are kept until both have come.
+    with futures.ThreadPoolExecutor(max_workers=1) as executor:
+        sb_loaded = executor.submit(sb_idl.start)
+        helper.start()
+        sb_api = member_status.sb_api = sb_loaded.result()
+    sb_idl.notify_handler.release(helper.settled)
+    nb_handler.release(helper.settled)
 
     # NOTE(froyo): Maintenance task initialization added here
     # as it will be a long life task managed through the Octavia
@@ -64,17 +74,17 @@ def OvnProviderAgent(exit_event):
     # short life service invocated by Octavia API.
     maintenance_thread = maintenance.MaintenanceThread()
     maintenance_thread.add_periodics(
-        maintenance.DBInconsistenciesPeriodics())
+        maintenance.DBInconsistenciesPeriodics(helper.ovn_nbdb_api))
     maintenance_thread.add_periodics(
         maintenance.DeadChassisPeriodics(
-            helper, ovn_sb_idl_for_events, sb_api))
+            helper, sb_idl, sb_api))
     maintenance_thread.start()
 
     LOG.info('OVN provider agent has started.')
     exit_event.wait()
     LOG.info('OVN provider agent is exiting.')
-    ovn_nb_idl_for_events.notify_handler.unwatch_events(events)
-    c.stop()
-    ovn_sb_idl_for_events.notify_handler.unwatch_events(sb_events)
-    ovn_sb_idl_for_events.stop()
+    nb_handler.unwatch_events(events)
+    event_lock.stop()
+    sb_idl.notify_handler.unwatch_events(sb_events)
+    sb_idl.stop()
     maintenance_thread.stop()

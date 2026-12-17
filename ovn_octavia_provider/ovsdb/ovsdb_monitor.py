@@ -13,10 +13,13 @@
 #    under the License.
 
 import abc
+import gc
 import os
+import threading
 
 from oslo_config import cfg
 from oslo_log import log
+from ovs.db import idl as ovs_idl
 from ovs.stream import Stream
 from ovsdbapp.backend.ovs_idl import connection
 from ovsdbapp.backend.ovs_idl import idlutils
@@ -26,6 +29,35 @@ from ovn_octavia_provider.common import config as ovn_config
 
 CONF = cfg.CONF
 LOG = log.getLogger(__name__)
+
+
+class _NoGarbageCollection:
+    """Keeps the garbage collector off while any connection loads.
+
+    It goes through all the rows again and again while they come, and finds
+    nothing. It is one for the process, where each connection has a thread.
+    """
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._users = 0
+        self._was_enabled = False
+
+    def start(self):
+        with self._lock:
+            if not self._users:
+                self._was_enabled = gc.isenabled()
+                gc.disable()
+            self._users += 1
+
+    def stop(self):
+        with self._lock:
+            self._users -= 1
+            if not self._users and self._was_enabled:
+                gc.enable()
+
+
+NO_GC = _NoGarbageCollection()
 
 
 class BaseOvnIdl(connection.OvsdbIdl):
@@ -39,7 +71,8 @@ class BaseOvnIdl(connection.OvsdbIdl):
 
 class OvnIdl(BaseOvnIdl):
 
-    def __init__(self, driver, remote, schema, notifier=True):
+    def __init__(self, driver, remote, schema, notifier=True,
+                 event_lock=None):
         super().__init__(remote, schema)
         self.driver = driver
         if notifier:
@@ -64,15 +97,85 @@ class OvnIdl(BaseOvnIdl):
         #    ovsdb server would assign the lock to one of the other neutron
         #    servers.
         self.event_lock_name = "ovn_provider_driver_event_lock"
+        # The connection that holds the event lock, when it is not this one:
+        # python-ovs commits nothing on a connection waiting for a lock.
+        self._event_lock = event_lock
+        # Whether the content of the database is still to come.
+        self._loading = True
+        self._no_gc = False
+        # What the watched tables held before a reload, {name: {uuid: row}}.
+        self._before_reload = None
+
+    def cooperative_yield(self):
+        # It sleeps on every row, which adds up to much of the load.
+        if not self._loading:
+            super().cooperative_yield()
+
+    def run(self):
+        if self._loading:
+            self._stop_gc()
+        try:
+            changed = super().run()
+            if self._loading and self.state == self.IDL_S_MONITORING:
+                self._loading = False
+                self._notify_lost()
+            return changed
+        finally:
+            if self._no_gc:
+                self._no_gc = False
+                NO_GC.stop()
+
+    def _stop_gc(self):
+        if not self._no_gc:
+            self._no_gc = True
+            NO_GC.start()
+
+    def _Idl__clear(self):
+        """Keep the rows python-ovs drops to load the database again.
+
+        It does so after a disconnection during which the server went past
+        the few changes it remembers, then tells of every row as a new one
+        and of none of those deleted meanwhile.
+        """
+        self._loading = True
+        self._stop_gc()
+        if self.notify_handler:
+            before = self._before_reload or {}
+            for name in self.notify_handler.watched_tables():
+                if name in self.tables and len(self.tables[name].rows):
+                    before.setdefault(name, {}).update(
+                        self.tables[name].rows.items())
+            self._before_reload = before or None
+        super()._Idl__clear()
+
+    def _notify_lost(self):
+        """Tell of the rows that were gone when the database came back."""
+        before, self._before_reload = self._before_reload, None
+        for rows in (before or {}).values():
+            for row in rows.values():
+                self._dispatch(ovs_idl.ROW_DELETE, row, None)
 
     def notify(self, event, row, updates=None):
-        # Do not handle the notification if the event lock is requested,
-        # but not granted by the ovsdb-server.
-        if self.is_lock_contended:
-            return
         if not self.notify_handler:
             return
-        row = idlutils.frozen_row(row)
+        if self._before_reload and event == ovs_idl.ROW_CREATE:
+            old = self._before_reload.get(row._table.name, {}).pop(
+                row.uuid, None)
+            if old is not None:
+                changed = {column: old._data[column]
+                           for column in row._table.columns
+                           if old._data[column] != row._data[column]}
+                if not changed:
+                    return
+                event = ovs_idl.ROW_UPDATE
+                updates = ovs_idl.Row(self, row._table, row.uuid, changed)
+        self._dispatch(event, row, updates)
+
+    def _dispatch(self, event, row, updates):
+        # Do not handle the notification if the event lock is requested,
+        # but not granted by the ovsdb-server.
+        if (self._event_lock or self).is_lock_contended:
+            return
         self.notify_handler.notify(event, row, updates)
 
     @abc.abstractmethod
@@ -81,9 +184,88 @@ class OvnIdl(BaseOvnIdl):
 
 
 class OvnDbNotifyHandler(event.RowEventHandler):
+    ROW_CREATE = ovs_idl.ROW_CREATE
+
     def __init__(self, driver):
         super().__init__()
         self.driver = driver
+        # What happened, kept until release(), or None to pass it on.
+        self._held = None
+        self._held_lock = threading.Lock()
+        # The tables whose new rows are for some event.
+        self._held_tables = frozenset()
+
+    def watched_tables(self, kind=None):
+        with self._lock:
+            return frozenset(watched.table for watched in self._watched_events
+                             if kind is None or kind in watched.events)
+
+    def notify(self, event, row, updates=None):
+        if self._keep_new(event, row):
+            return
+        # Matched first: a copy of a row costs more than all the rest of
+        # loading it, and nearly none is for an event.
+        matching = self.matching_events(event, row, updates)
+        if not matching:
+            return
+        row = idlutils.frozen_row(row)
+        with self._held_lock:
+            if self._held is not None:
+                self._held.append((matching, event, row, updates))
+                return
+        self._put(matching, event, row, updates)
+
+    def _keep_new(self, event, row):
+        """Keep a new row as it is, when the events are being kept.
+
+        A match writes the whole row as text, so even that is left for the
+        few that settled() does not leave out.
+        """
+        if event != self.ROW_CREATE or self._held is None:
+            return False
+        with self._held_lock:
+            if self._held is None:
+                return False
+            if row._table.name in self._held_tables:
+                self._held.append((None, event, row, None))
+            return True
+
+    def _put(self, matching, event, row, updates):
+        for match in matching:
+            self.notifications.put((match, event, row, updates))
+
+    def hold(self):
+        """Keep the events watched until what handles them is ready."""
+        self._held_tables = self.watched_tables(self.ROW_CREATE)
+        with self._held_lock:
+            self._held = []
+
+    def release(self, settled):
+        """Pass on the events kept, and those to come.
+
+        :param settled: called with each new row kept, tells those with
+            nothing to do.
+        """
+        while True:
+            with self._held_lock:
+                held, self._held = self._held, []
+                if not held:
+                    self._held = None
+                    return
+            # Not under the lock, where the connection would wait.
+            for matching, kind, row, updates in held:
+                if matching is None:
+                    try:
+                        if settled(row):
+                            continue
+                        matching = self.matching_events(kind, row, updates)
+                        if matching:
+                            row = idlutils.frozen_row(row)
+                    except Exception:
+                        LOG.exception('Could not read a new row of %s',
+                                      row._table.name)
+                        continue
+                self._put(matching, kind, row, updates)
 
 
 def check_and_set_ssl_files(schema_name):

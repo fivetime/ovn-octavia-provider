@@ -14,15 +14,45 @@
 from unittest import mock
 
 from ovn_octavia_provider import agent as ovn_agent
+from ovn_octavia_provider.ovsdb import impl_idl_ovn
 from ovn_octavia_provider.tests.unit import base as ovn_base
 
 
 class TestOvnProviderAgent(ovn_base.TestOvnOctaviaBase):
+
+    def setUp(self):
+        super().setUp()
+        self.lock = mock.patch.object(
+            impl_idl_ovn, 'OvnNbIdlForEventLock').start()
 
     def test_exit(self):
         mock_exit_event = mock.MagicMock()
         mock_exit_event.is_set.side_effect = [False, False, False, False, True]
         ovn_agent.OvnProviderAgent(mock_exit_event)
         self.assertEqual(1, mock_exit_event.wait.call_count)
-        self.assertEqual(3, self.mock_ovn_nb_idl.call_count)
+        self.mock_ovn_nb_idl.assert_called_once_with(
+            event_lock=self.lock.return_value, notifier=True)
         self.assertEqual(1, self.mock_ovn_sb_idl.call_count)
+        self.lock.return_value.stop.assert_called_once_with()
+
+    def test_events_wait_for_both_databases(self):
+        calls = mock.Mock()
+        nb, sb = self.mock_ovn_nb_idl.return_value, (
+            self.mock_ovn_sb_idl.return_value)
+        calls.attach_mock(self.lock.return_value.start, 'lock')
+        calls.attach_mock(nb.notify_handler, 'nb')
+        calls.attach_mock(sb.notify_handler, 'sb')
+        calls.attach_mock(sb.start, 'load_sb')
+        calls.attach_mock(self.mock_ovsdb_nb_idl, 'load_nb')
+        ovn_agent.OvnProviderAgent(mock.MagicMock())
+        names = [call[0] for call in calls.mock_calls]
+        order = ['sb.watch_events', 'sb.hold', 'nb.watch_events', 'nb.hold',
+                 'sb.release', 'nb.release']
+        self.assertEqual(order, [name for name in names if name in order])
+        self.assertEqual('lock', names[0])
+        for load in ('load_sb', 'load_nb'):
+            self.assertLess(names.index('nb.hold'), names.index(load))
+            self.assertLess(names.index(load), names.index('sb.release'))
+        (_lrp, _lsp, member_status), = (
+            nb.notify_handler.watch_events.call_args.args)
+        self.assertIs(sb.start.return_value, member_status.sb_api)
