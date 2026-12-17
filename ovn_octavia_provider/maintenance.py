@@ -69,6 +69,28 @@ class DBInconsistenciesPeriodics(object):
                                   ovn_conf.get_ovn_ovsdb_timeout())
         self.ovn_nbdb_api = impl_idl_ovn.OvsdbNbOvnIdl(c)
 
+    def _done(self, task):
+        """Whether a one-off task has finished, on any agent, ever.
+
+        Each reads every port of its kind, or one per load balancer, on
+        every start of every agent; once is enough.
+        """
+        for row in self.ovn_nbdb_api.db_list_rows('NB_Global').execute(
+                check_error=True):
+            if row.external_ids.get(ovn_const.OVN_MAINTENANCE_KEY_PREFIX +
+                                    task) == 'done':
+                return True
+        return False
+
+    def _mark_done(self, task):
+        for row in self.ovn_nbdb_api.db_list_rows('NB_Global').execute(
+                check_error=True):
+            self.ovn_nbdb_api.db_set(
+                'NB_Global', row.uuid,
+                ('external_ids',
+                 {ovn_const.OVN_MAINTENANCE_KEY_PREFIX + task: 'done'})
+            ).execute(check_error=True)
+
     @periodics.periodic(spacing=600, run_immediately=True)
     def change_device_owner_lb_hm_ports(self):
         """Change the device_owner for the OVN LB HM port existing.
@@ -81,6 +103,8 @@ class DBInconsistenciesPeriodics(object):
         """
         LOG.debug('Maintenance task: checking device_owner for OVN LB HM '
                   'ports.')
+        if self._done('hm-port-owner'):
+            raise periodics.NeverAgain()
         neutron_client = clients.get_neutron_client()
         ovn_lb_hm_ports = neutron_client.ports(
             device_owner=n_const.DEVICE_OWNER_DISTRIBUTED)
@@ -121,6 +145,7 @@ class DBInconsistenciesPeriodics(object):
             # NOTE(froyo): No ports found to update, or all of them done.
             LOG.debug('Maintenance task: no more ports left, stopping the '
                       'periodic task.')
+            self._mark_done('hm-port-owner')
             raise periodics.NeverAgain()
         LOG.debug('Maintenance task: device_owner and device_id checked for '
                   'OVN LB HM ports.')
@@ -155,6 +180,8 @@ class DBInconsistenciesPeriodics(object):
         """
         LOG.debug('Maintenance task: checking device_owner and device_id '
                   'for OVN LB VIP ports.')
+        if self._done('vip-port-owner'):
+            raise periodics.NeverAgain()
         neutron_client = clients.get_neutron_client()
         ovn_lbs = self.ovn_nbdb_api.db_list_rows(
             'Load_Balancer').execute(check_error=True)
@@ -223,6 +250,7 @@ class DBInconsistenciesPeriodics(object):
 
         LOG.debug('Maintenance task: device_owner and device_id checked '
                   'for OVN LB VIP ports.')
+        self._mark_done('vip-port-owner')
         raise periodics.NeverAgain()
 
     # TODO(froyo): Remove this in the Caracal+4 cycle

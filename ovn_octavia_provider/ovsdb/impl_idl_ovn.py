@@ -316,6 +316,10 @@ class OvsdbSbOvnIdl(sb_impl_idl.OvnSbApiIdlImpl, Backend):
         return FindByIndexCommand(self, ServiceMonitorPortIndex, logical_port,
                                   *conditions)
 
+    def service_monitor_find_by_chassis(self, chassis_name, *conditions):
+        return FindByIndexCommand(self, ServiceMonitorChassisIndex,
+                                  chassis_name, *conditions)
+
 
 class RowIndex:
     """Rows of a table by values found in them.
@@ -462,12 +466,41 @@ class ServiceMonitorPortIndex(RowIndex):
         return [atom.value for atom in datum.values]
 
 
+class ServiceMonitorChassisIndex(RowIndex):
+    """Service monitors by the chassis that probes them.
+
+    Thousands of rows share a chassis, so they are kept in a set.
+    """
+    TABLE = 'Service_Monitor'
+    COLUMN = 'chassis_name'
+    NAME = 'service_monitor_chassis'
+
+    @staticmethod
+    def values(datum):
+        return [atom.value for atom in datum.values]
+
+    def add(self, row):
+        for value in self._values(row):
+            self._uuids.setdefault(value, set()).add(row.uuid)
+
+    def remove(self, row):
+        for value in self._values(row):
+            uuids = self._uuids.get(value)
+            if uuids is not None:
+                uuids.discard(row.uuid)
+                if not uuids:
+                    del self._uuids[value]
+
+    def get(self, value):
+        return tuple(self._uuids.get(value, ()))
+
+
 class OvnNbIdlForLb(ovsdb_monitor.OvnIdl):
     SCHEMA = "OVN_Northbound"
     TABLES = ('Logical_Switch', 'Load_Balancer', 'Load_Balancer_Health_Check',
               'Logical_Router', 'Logical_Switch_Port', 'Logical_Router_Port',
               'Logical_Router_Static_Route',
-              'Gateway_Chassis', 'NAT', 'HA_Chassis_Group')
+              'Gateway_Chassis', 'NAT', 'HA_Chassis_Group', 'NB_Global')
 
     def __init__(self, event_lock_name=None, notifier=True):
         self.conn_string = config.get_ovn_nb_connection()
@@ -503,6 +536,7 @@ class OvnSbIdlForLb(ovsdb_monitor.OvnIdl):
         super().__init__(
             driver=None, remote=self.conn_string, schema=helper)
         ServiceMonitorPortIndex.install(self)
+        ServiceMonitorChassisIndex.install(self)
         self.event_lock_name = event_lock_name
         if self.event_lock_name:
             self.set_lock(self.event_lock_name)

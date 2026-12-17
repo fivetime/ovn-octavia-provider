@@ -317,6 +317,52 @@ class TestServiceMonitorFindByPort(base.BaseTestCase):
         self.assertEqual([uuids[0]], [row.uuid for row in cmd.result])
 
 
+class TestServiceMonitorFindByChassis(base.BaseTestCase):
+
+    def test_find(self):
+        ovn_config.register_opts()
+        # Newer than the schema here, which has no chassis_name yet.
+        schema = jsonutils.loads(open(schema_files['OVN_Southbound']).read())
+        schema['tables']['Service_Monitor']['columns']['chassis_name'] = {
+            'type': 'string'}
+        location = self.get_temp_file_path('ovn-sb.ovsschema')
+        with open(location, 'w') as f:
+            f.write(jsonutils.dumps(schema))
+        mock.patch.object(
+            idlutils, 'get_schema_helper',
+            side_effect=lambda x, y: ovs_idl.SchemaHelper(
+                location=location)).start()
+        idl = impl_idl_ovn.OvnSbIdlForLb()
+
+        def update(uuid, change):
+            idl._Idl__parse_update({'Service_Monitor': {str(uuid): change}},
+                                   ovs_idl.OVSDB_UPDATE2)
+
+        def find(chassis, *conditions):
+            cmd = impl_idl_ovn.OvsdbSbOvnIdl.service_monitor_find_by_chassis(
+                mock.Mock(tables=idl.tables), chassis, *conditions)
+            cmd.run_idl(None)
+            return {row.uuid for row in cmd.result}
+
+        uuids = []
+        for chassis, port in (('ch-1', 80), ('ch-1', 81), ('ch-2', 80)):
+            uuids.append(uuidlib.uuid4())
+            update(uuids[-1], {'insert': {'chassis_name': chassis,
+                                          'ip': '10.0.0.1', 'port': port}})
+        self.assertEqual(set(uuids[:2]), find('ch-1'))
+        self.assertEqual({uuids[0]}, find('ch-1', ('port', '=', 80)))
+        update(uuids[0], {'modify': {'chassis_name': 'ch-2'}})
+        self.assertEqual({uuids[1]}, find('ch-1'))
+        self.assertEqual({uuids[0], uuids[2]}, find('ch-2'))
+        update(uuids[1], {'delete': None})
+        self.assertEqual(set(), find('ch-1'))
+        index = idl.tables['Service_Monitor'].rows.indexes[
+            impl_idl_ovn.ServiceMonitorChassisIndex.NAME]
+        self.assertNotIn('ch-1', index._uuids)
+        idl._Idl__clear()
+        self.assertEqual(set(), find('ch-2'))
+
+
 class TestOvnSbIdlForLb(base.BaseTestCase):
 
     def setUp(self):
