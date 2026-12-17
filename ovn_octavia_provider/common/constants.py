@@ -90,7 +90,6 @@ REQ_TYPE_HM_UPDATE = 'hm_update'
 REQ_TYPE_HM_DELETE = 'hm_delete'
 REQ_TYPE_HM_UPDATE_EVENT = 'hm_update_event'
 
-REQ_TYPE_EXIT = 'exit'
 
 # Request information constants
 REQ_INFO_ACTION_ASSOCIATE = 'associate'
@@ -138,7 +137,6 @@ HM_EVENT_MEMBER_PORT_OFFLINE = ['offline']
 OVN_CONTROLLER_BINARY = 'ovn-controller'
 
 # max timeout for request
-MAX_TIMEOUT_REQUEST = 5
 
 AFFINITY_TIMEOUT = "affinity_timeout"
 # This driver only supports SOURCE_IP sesssion persistency option

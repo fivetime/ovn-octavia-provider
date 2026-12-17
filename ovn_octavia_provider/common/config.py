@@ -98,6 +98,15 @@ ovn_opts = [
                         'nothing is set offline: that many failing together '
                         'is taken for a fault of the control plane rather '
                         'than of the chassis.')),
+    cfg.IntOpt('request_workers',
+               min=1,
+               default=4,
+               help=_('How many load balancers each process works on at '
+                      'once. Requests of one load balancer always run one '
+                      'by one, in the order they came. With one worker a '
+                      'request that has to wait, for Neutron or for its '
+                      'status to be accepted, holds up every other load '
+                      'balancer of the process.')),
 ]
 
 neutron_opts = [
@@ -253,6 +262,10 @@ def get_ovn_ovsdb_retry_max_interval():
 
 def get_ovn_ovsdb_probe_interval():
     return cfg.CONF.ovn.ovsdb_probe_interval
+
+
+def get_request_workers():
+    return cfg.CONF.ovn.request_workers
 
 
 def get_dead_chassis_check_interval():

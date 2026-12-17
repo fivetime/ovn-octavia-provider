@@ -14,7 +14,6 @@
 
 import atexit
 import copy
-import queue
 import re
 import threading
 
@@ -44,6 +43,7 @@ from ovn_octavia_provider.common import constants as ovn_const
 from ovn_octavia_provider.common import utils
 from ovn_octavia_provider.i18n import _
 from ovn_octavia_provider.ovsdb import impl_idl_ovn
+from ovn_octavia_provider import workers
 
 CONF = cfg.CONF  # Gets Octavia Conf as it runs under o-api domain
 
@@ -77,9 +77,13 @@ class _VipReach:
 class OvnProviderHelper():
 
     def __init__(self, notifier=True):
-        self.requests = queue.Queue()
-        self.helper_thread = threading.Thread(target=self.request_handler)
-        self.helper_thread.daemon = True
+        self._workers = workers.OrderedWorkers(
+            self._handle_request, ovn_conf.get_request_workers())
+        # The load balancers of the pools about to be created.
+        self._new_pools = {}
+        # One of them is held by whoever adds a user to the health monitor
+        # port of a subnet, or removes the port for having none.
+        self._hm_port_locks = [threading.RLock() for _ in range(64)]
         self._octavia_driver_lib = o_driver_lib.DriverLibrary()
         ovsdb_monitor.check_and_set_ssl_files('OVN_Northbound')
         self._init_lb_actions()
@@ -89,7 +93,7 @@ class OvnProviderHelper():
         self.ovn_nbdb_api = impl_idl_ovn.OvsdbNbOvnIdl(c)
         atexit.register(self.ovn_nbdb_api.ovsdb_connection.stop)
 
-        self.helper_thread.start()
+        self._workers.start()
 
     def _init_lb_actions(self):
         self._lb_request_func_maps = {
@@ -131,8 +135,7 @@ class OvnProviderHelper():
             for k, v in status.items()}
 
     def shutdown(self):
-        self.requests.put({'type': ovn_const.REQ_TYPE_EXIT},
-                          timeout=ovn_const.MAX_TIMEOUT_REQUEST)
+        self._workers.close()
 
     @staticmethod
     def _map_val(row, col, key):
@@ -184,9 +187,16 @@ class OvnProviderHelper():
             return True
         return False
 
+    def _hm_port_lock(self, subnet_id):
+        return self._hm_port_locks[hash(subnet_id) % len(self._hm_port_locks)]
+
     def _clean_up_hm_port(self, subnet_id):
         # Method to delete the hm port created for subnet_id it there isn't any
         # other health monitor using it
+        with self._hm_port_lock(subnet_id):
+            self._delete_unused_hm_port(subnet_id)
+
+    def _delete_unused_hm_port(self, subnet_id):
         neutron_client = clients.get_neutron_client()
 
         hm_checks_port = self._neutron_list_ports(
@@ -526,39 +536,82 @@ class OvnProviderHelper():
         return self.ovn_nbdb_api.find_lb_in_table(
             lb, table).execute(check_error=True)
 
-    def request_handler(self):
-        while True:
-            try:
-                request = self.requests.get(
-                    timeout=ovn_const.MAX_TIMEOUT_REQUEST)
-            except queue.Empty:
-                continue
-
-            request_type = request['type']
-            if request_type == ovn_const.REQ_TYPE_EXIT:
-                break
-
-            request_handler = self._lb_request_func_maps.get(request_type)
-            try:
-                if request_handler:
-                    LOG.debug("Handling request %(req)s with info %(info)s",
-                              {'req': request_type, 'info': request['info']})
-                    status = request_handler(request['info'])
-                    if status:
-                        self._update_status_to_octavia(status)
-                self.requests.task_done()
-            except driver_exceptions.UpdateStatusError as e:
-                LOG.error("Error while updating the load balancer status: %s",
-                          e.fault_string)
-                # TODO(haleyb): The resource(s) we were updating status for
-                # should be cleaned-up
-            except Exception:
-                # If any unexpected exception happens we don't want the
-                # notify_loop to exit.
-                LOG.exception('Unexpected exception in request_handler')
+    def _handle_request(self, request):
+        request_type = request['type']
+        request_handler = self._lb_request_func_maps.get(request_type)
+        try:
+            if request_handler:
+                LOG.debug("Handling request %(req)s with info %(info)s",
+                          {'req': request_type, 'info': request['info']})
+                status = request_handler(request['info'])
+                if status:
+                    self._update_status_to_octavia(status)
+        except driver_exceptions.UpdateStatusError as e:
+            LOG.error("Error while updating the load balancer status: %s",
+                      e.fault_string)
+            # TODO(haleyb): The resource(s) we were updating status for
+            # should be cleaned-up
+        except Exception:
+            LOG.exception('Unexpected exception in request_handler')
+        finally:
+            if request_type == ovn_const.REQ_TYPE_POOL_CREATE:
+                # From here on the pool is found in OVN.
+                self._new_pools.pop(request['info'][constants.ID], None)
 
     def add_request(self, req):
-        self.requests.put(req, timeout=ovn_const.MAX_TIMEOUT_REQUEST)
+        if len(self._workers.threads) == 1:
+            # A single key is a single queue.
+            self._workers.submit('all', req)
+            return
+        req_type, info = req['type'], req['info']
+        if req_type == ovn_const.REQ_TYPE_HM_UPDATE_EVENT:
+            # Many load balancers may share the backend.
+            for ovn_lb in info['ovn_lbs']:
+                self._workers.submit(
+                    ovn_lb.name,
+                    {'type': req_type, 'info': {**info, 'ovn_lbs': [ovn_lb]}})
+            return
+        if req_type == ovn_const.REQ_TYPE_POOL_CREATE:
+            self._new_pools[info[constants.ID]] = info[
+                constants.LOADBALANCER_ID]
+        self._workers.submit(self._get_request_lb_id(req_type, info), req)
+
+    def _get_request_lb_id(self, req_type, info):
+        """The load balancer a request is about.
+
+        None when it may touch several or when there is no telling: the
+        request then has to run alone.
+        """
+        if req_type in (ovn_const.REQ_TYPE_LB_CREATE,
+                        ovn_const.REQ_TYPE_LB_UPDATE,
+                        ovn_const.REQ_TYPE_LB_DELETE):
+            return info[constants.ID]
+        if req_type == ovn_const.REQ_TYPE_HANDLE_VIP_FIP:
+            return info['ovn_lb'].name
+        if req_type in (ovn_const.REQ_TYPE_LB_CREATE_LRP_ASSOC,
+                        ovn_const.REQ_TYPE_LB_DELETE_LRP_ASSOC):
+            return None
+        if isinstance(info, list):
+            if not info:
+                # A pool created without members: about no load balancer.
+                return ''
+            info = info[0]
+        if constants.LOADBALANCER_ID in info:
+            return info[constants.LOADBALANCER_ID]
+        # Members and health monitors only name their pool, which is not in
+        # OVN yet when they come with it. In this order: the pool is there
+        # by the time it is no longer a new one.
+        pool_id = info[constants.POOL_ID]
+        lb_id = self._new_pools.get(pool_id)
+        if lb_id:
+            return lb_id
+        try:
+            _, ovn_lb = self._find_ovn_lb_by_pool_id(pool_id)
+        except Exception:
+            LOG.exception('Could not find the load balancer of pool %s',
+                          pool_id)
+            return None
+        return ovn_lb.name if ovn_lb else None
 
     @tenacity.retry(
         retry=tenacity.retry_if_exception_type(
@@ -3981,34 +4034,38 @@ class OvnProviderHelper():
                     ovn_const.OVN_NETWORK_NAME_EXT_ID_KEY).split('neutron-')[1]
                 project_id = member_lsp.external_ids.get(
                     ovn_const.OVN_PROJECT_EXT_ID_KEY)
-                hm_port = self._ensure_hm_ovn_port(
-                    network_id, mb_subnet, project_id)
-                if not hm_port:
-                    LOG.error("No port on network %(network)s available for "
-                              "health monitoring. Cannot find a Health "
-                              "Monitor for pool %(pool)s.",
-                              {'network': network_id, 'pool': pool_key})
-                    return None
-                hm_source_ip = None
-                for fixed_ip in hm_port['fixed_ips']:
-                    if fixed_ip['subnet_id'] == mb_subnet:
-                        hm_source_ip = fixed_ip['ip_address']
-                        break
-                if not hm_source_ip:
-                    LOG.error("No port on subnet %(subnet)s available for "
-                              "health monitoring member IP %(member)s. Cannot "
-                              "find a Health Monitor for pool %(pool)s.",
-                              {'subnet': mb_subnet,
-                               'member': mb_ip,
-                               'pool': pool_key})
-                    return None
-                self._update_ip_port_mappings(ovn_lb,
-                                              backend_ip,
-                                              member_lsp.name,
-                                              hm_source_ip,
-                                              pool_key,
-                                              delete,
-                                              member_id=member_id)
+                # Until the mapping names its address, nothing tells that the
+                # port is in use.
+                with self._hm_port_lock(mb_subnet):
+                    hm_port = self._ensure_hm_ovn_port(
+                        network_id, mb_subnet, project_id)
+                    if not hm_port:
+                        LOG.error("No port on network %(network)s available "
+                                  "for health monitoring. Cannot find a "
+                                  "Health Monitor for pool %(pool)s.",
+                                  {'network': network_id, 'pool': pool_key})
+                        return None
+                    hm_source_ip = None
+                    for fixed_ip in hm_port['fixed_ips']:
+                        if fixed_ip['subnet_id'] == mb_subnet:
+                            hm_source_ip = fixed_ip['ip_address']
+                            break
+                    if not hm_source_ip:
+                        LOG.error("No port on subnet %(subnet)s available "
+                                  "for health monitoring member IP "
+                                  "%(member)s. Cannot find a Health Monitor "
+                                  "for pool %(pool)s.",
+                                  {'subnet': mb_subnet,
+                                   'member': mb_ip,
+                                   'pool': pool_key})
+                        return None
+                    self._update_ip_port_mappings(ovn_lb,
+                                                  backend_ip,
+                                                  member_lsp.name,
+                                                  hm_source_ip,
+                                                  pool_key,
+                                                  delete,
+                                                  member_id=member_id)
                 return constants.ONLINE
 
         # NOTE(froyo): If the backend is not located
