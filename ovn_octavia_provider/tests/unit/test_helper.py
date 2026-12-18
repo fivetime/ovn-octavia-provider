@@ -3385,6 +3385,71 @@ class TestOvnProviderHelper(ovn_base.TestOvnOctaviaBase):
                 self.network.load_balancer[0],
                 self.router, delete=True)
 
+    def _other_router_on_network(self, lbs, gateway=False,
+                                 networks=('10.0.0.1/24',)):
+        port = fakes.FakeOvsdbRow.create_one_ovsdb_row(attrs={
+            'gateway_chassis': ['gw'] if gateway else [],
+            'ha_chassis_group': [],
+            'networks': list(networks),
+            'external_ids': {
+                ovn_const.OVN_NETWORK_NAME_EXT_ID_KEY: self.network.name}})
+        other = fakes.FakeOvsdbRow.create_one_ovsdb_row(attrs={
+            'uuid': uuidutils.generate_uuid(), 'load_balancer': lbs,
+            'ports': [port]})
+        # The routers the index of the router ports finds on the switch.
+        finder = mock.patch.object(self.helper, '_find_lrs_of_ls',
+                                   return_value=[self.router, other])
+        finder.start()
+        self.addCleanup(finder.stop)
+
+    def test_lb_delete_lrp_assoc_r_lb_on_other_router_of_network(self):
+        # The network is still routed to the VIP through the other router.
+        self._other_router_on_network([self.router.load_balancer[0]])
+        self.helper.lb_delete_lrp_assoc(
+            {'network': self.network, 'router': self.router})
+        self.helper._update_lb_to_ls_association.assert_not_called()
+
+    def test_lb_delete_lrp_assoc_r_lb_on_other_router_gateway(self):
+        # A gateway interface does not take the load balancer to the switch.
+        self._other_router_on_network([self.router.load_balancer[0]],
+                                      gateway=True)
+        self.helper.lb_delete_lrp_assoc(
+            {'network': self.network, 'router': self.router})
+        self.helper._update_lb_to_ls_association.assert_called_once_with(
+            self.router.load_balancer[0], network_id=self.network.uuid,
+            associate=False, update_ls_ref=False)
+
+    def test_lb_delete_lrp_assoc_r_lb_other_router_other_ip_version(self):
+        # An IPv6 interface does not take an IPv4 load balancer to the
+        # switch, so it does not keep it there either.
+        self._other_router_on_network([self.router.load_balancer[0]],
+                                      networks=['fd00::1/64'])
+        self.helper.lb_delete_lrp_assoc(
+            {'network': self.network, 'router': self.router})
+        self.helper._update_lb_to_ls_association.assert_called_once_with(
+            self.router.load_balancer[0], network_id=self.network.uuid,
+            associate=False, update_ls_ref=False)
+
+    def test_lb_delete_lrp_assoc_r_lb_not_on_other_router(self):
+        self._other_router_on_network([])
+        self.helper.lb_delete_lrp_assoc(
+            {'network': self.network, 'router': self.router})
+        self.helper._update_lb_to_ls_association.assert_called_once_with(
+            self.router.load_balancer[0], network_id=self.network.uuid,
+            associate=False, update_ls_ref=False)
+
+    def test_lb_delete_lrp_assoc_kept_lb_on_other_router_of_network(self):
+        kept = self.network.load_balancer[0]
+        self._other_router_on_network([kept])
+        with mock.patch.object(self.helper, '_lbs_kept_by_vip',
+                               return_value={kept}), \
+                mock.patch.object(self.helper,
+                                  '_remove_lb_from_detached_ls') as remove:
+            self.helper.lb_delete_lrp_assoc(
+                {'network': self.network, 'router': self.router})
+        remove.assert_not_called()
+        self.helper._update_lb_to_lr_association.assert_not_called()
+
     def test_lb_create_lrp_assoc_handler(self):
         lrp = fakes.FakeOvsdbRow.create_one_ovsdb_row(
             attrs={'external_ids': {ovn_const.OVN_ROUTER_IS_EXT_GW: 'False'}})
@@ -3464,6 +3529,260 @@ class TestOvnProviderHelper(ovn_base.TestOvnOctaviaBase):
         self.network.load_balancer = self.router.load_balancer
         self.helper.lb_create_lrp_assoc(info)
         self.helper._update_lb_to_lr_association.assert_not_called()
+
+    def _lb_with_ls_refs(self, *ls_names):
+        return mock.Mock(uuid=uuidutils.generate_uuid(), external_ids={
+            ovn_const.LB_EXT_IDS_LS_REFS_KEY: jsonutils.dumps(
+                {name: 1 for name in ls_names})})
+
+    # Each of the ways a gateway port can be told: Neutron marks it with
+    # neutron:is_ext_gw, OVN binds it to gateway chassis, but only while
+    # there is a gateway chassis to bind it to.
+    GW_SIGNALS = ('is_ext_gw', 'gateway_chassis', 'ha_chassis_group')
+
+    def _lrp(self, ls_name, *gw_signals):
+        return fakes.FakeOvsdbRow.create_one_ovsdb_row(attrs={
+            'gateway_chassis': (
+                ['gw'] if 'gateway_chassis' in gw_signals else []),
+            'ha_chassis_group': (
+                ['hcg'] if 'ha_chassis_group' in gw_signals else []),
+            'networks': ['10.0.0.1/24'],
+            'external_ids': {
+                ovn_const.OVN_NETWORK_NAME_EXT_ID_KEY: ls_name,
+                ovn_const.OVN_ROUTER_IS_EXT_GW: str(
+                    'is_ext_gw' in gw_signals)}})
+
+    def _gw_lrps(self, ls_name):
+        """A gateway port with every signal, then with each one alone."""
+        for signals in [self.GW_SIGNALS] + [(s,) for s in self.GW_SIGNALS]:
+            yield signals, self._lrp(ls_name, *signals)
+
+    def test_lb_create_lrp_assoc_lb_passing_by_network(self):
+        # On the switch only because another router put it there.
+        passing = self._lb_with_ls_refs('neutron-elsewhere')
+        self.network.load_balancer = [passing]
+        self.router.load_balancer = []
+        info = {'network': self.network, 'router': self.router,
+                'is_gw_port': False}
+        self.helper.lb_create_lrp_assoc(info)
+        self.helper._update_lb_to_lr_association.assert_not_called()
+
+    def test_lb_create_lrp_assoc_lb_vip_on_network_without_refs(self):
+        owned = self._lb_with_ls_refs()
+        owned.external_ids[ovn_const.LB_EXT_IDS_VIP_PORT_ID_KEY] = 'vip'
+        self.network.load_balancer = [owned]
+        self.router.load_balancer = []
+        self.helper.ovn_nbdb_api.lookup.return_value = (
+            fakes.FakeOvsdbRow.create_one_ovsdb_row(attrs={
+                'name': 'vip', 'external_ids': {
+                    ovn_const.OVN_NETWORK_NAME_EXT_ID_KEY:
+                        self.network.name}}))
+        info = {'network': self.network, 'router': self.router,
+                'is_gw_port': False}
+        self.helper.lb_create_lrp_assoc(info)
+        self.helper._update_lb_to_lr_association.assert_called_once_with(
+            owned, self.router)
+
+    def test_lb_create_lrp_assoc_lb_passing_by_router(self):
+        # On the router only because of another router's network.
+        passing = self._lb_with_ls_refs('neutron-elsewhere')
+        self.network.load_balancer = []
+        self.router.load_balancer = [passing]
+        self.router.ports = [self._lrp('neutron-other')]
+        info = {'network': self.network, 'router': self.router,
+                'is_gw_port': False}
+        self.helper.lb_create_lrp_assoc(info)
+        self.helper._update_lb_to_ls_association.assert_not_called()
+
+    def test_lb_create_lrp_assoc_lb_owned_by_router_network(self):
+        owned = self._lb_with_ls_refs('neutron-other')
+        self.network.load_balancer = []
+        self.router.load_balancer = [owned]
+        self.router.ports = [self._lrp('neutron-other')]
+        info = {'network': self.network, 'router': self.router,
+                'is_gw_port': False}
+        self.helper.lb_create_lrp_assoc(info)
+        self.helper._update_lb_to_ls_association.assert_called_once_with(
+            owned, network_id=self.network.uuid, associate=True,
+            update_ls_ref=False)
+
+    def _lb_with_member_on_provider_network(self):
+        # Members on provider networks leave no reference to their switch,
+        # yet _add_member() takes the load balancer to the routers with an
+        # interface on the member subnet.
+        lb = self._lb_with_ls_refs()
+        lb.external_ids['pool_%s' % uuidutils.generate_uuid()] = (
+            'member_%s_10.0.0.20:80_member-subnet' %
+            uuidutils.generate_uuid())
+        self.network.load_balancer = []
+        self.router.load_balancer = [lb]
+        self.router.ports = [self._lrp('neutron-prov')]
+        return lb
+
+    @mock.patch('ovn_octavia_provider.common.clients.get_neutron_client')
+    def test_lb_create_lrp_assoc_lb_member_on_router_provider_network(
+            self, net_cli):
+        owned = self._lb_with_member_on_provider_network()
+        net_cli.return_value.get_subnet.return_value = mock.Mock(
+            network_id='prov')
+        self.helper.lb_create_lrp_assoc(
+            {'network': self.network, 'router': self.router,
+             'is_gw_port': False})
+        net_cli.return_value.get_subnet.assert_called_once_with(
+            'member-subnet')
+        self.helper._update_lb_to_ls_association.assert_called_once_with(
+            owned, network_id=self.network.uuid, associate=True,
+            update_ls_ref=False)
+
+    @mock.patch('ovn_octavia_provider.common.clients.get_neutron_client')
+    def test_lb_create_lrp_assoc_lb_member_on_same_cidr_elsewhere(
+            self, net_cli):
+        # The member address is in the router's CIDR, but its subnet is on
+        # another network: the load balancer is only passing by.
+        self._lb_with_member_on_provider_network()
+        net_cli.return_value.get_subnet.return_value = mock.Mock(
+            network_id='elsewhere')
+        self.helper.lb_create_lrp_assoc(
+            {'network': self.network, 'router': self.router,
+             'is_gw_port': False})
+        self.helper._update_lb_to_ls_association.assert_not_called()
+
+    @mock.patch('ovn_octavia_provider.common.clients.get_neutron_client')
+    def test_lb_create_lrp_assoc_lb_member_off_router_networks(
+            self, net_cli):
+        self._lb_with_member_on_provider_network()
+        self.router.ports[0].networks = ['192.168.0.1/24']
+        self.helper.lb_create_lrp_assoc(
+            {'network': self.network, 'router': self.router,
+             'is_gw_port': False})
+        net_cli.return_value.get_subnet.assert_not_called()
+        self.helper._update_lb_to_ls_association.assert_not_called()
+
+    def test_lb_create_lrp_assoc_lb_vip_on_router_provider_network(self):
+        # VIPs on provider networks leave no reference to their switch.
+        owned = self._lb_with_ls_refs()
+        owned.external_ids[ovn_const.LB_EXT_IDS_VIP_PORT_ID_KEY] = 'vip'
+        self.network.load_balancer = []
+        self.router.load_balancer = [owned]
+        self.router.ports = [self._lrp('neutron-prov')]
+        self.helper.ovn_nbdb_api.lookup.return_value = (
+            fakes.FakeOvsdbRow.create_one_ovsdb_row(attrs={
+                'name': 'vip', 'external_ids': {
+                    ovn_const.OVN_NETWORK_NAME_EXT_ID_KEY: 'neutron-prov'}}))
+        info = {'network': self.network, 'router': self.router,
+                'is_gw_port': False}
+        self.helper.lb_create_lrp_assoc(info)
+        self.helper._update_lb_to_ls_association.assert_called_once_with(
+            owned, network_id=self.network.uuid, associate=True,
+            update_ls_ref=False)
+
+    @mock.patch('ovn_octavia_provider.common.clients.get_neutron_client')
+    def test_lb_create_lrp_assoc_lb_member_on_gw_network(self, net_cli):
+        # The gateway port brings the external network into the router, but
+        # it is not a network the router spreads load balancers to: neither
+        # _find_ls_for_lr() nor _find_lrs_of_ls() take it. Its CIDR must not
+        # make a passing load balancer look owned by the router.
+        lb = self._lb_with_ls_refs()
+        lb.external_ids['pool_%s' % uuidutils.generate_uuid()] = (
+            'member_%s_10.0.0.20:80_member-subnet' %
+            uuidutils.generate_uuid())
+        self.network.load_balancer = []
+        self.router.load_balancer = [lb]
+        net_cli.return_value.get_subnet.return_value = mock.Mock(
+            network_id='ext')
+        for signals, lrp in self._gw_lrps('neutron-ext'):
+            with self.subTest(gw_signals=signals):
+                net_cli.reset_mock()
+                self.helper._update_lb_to_ls_association.reset_mock()
+                self.router.ports = [lrp]
+                self.helper.lb_create_lrp_assoc(
+                    {'network': self.network, 'router': self.router,
+                     'is_gw_port': False})
+                net_cli.return_value.get_subnet.assert_not_called()
+                self.helper._update_lb_to_ls_association.assert_not_called()
+
+    def test_lb_create_lrp_assoc_lb_vip_on_gw_network(self):
+        # A VIP port on the external network leaves no reference to its
+        # switch; the gateway port must not make the load balancer look
+        # owned by the router either.
+        owned = self._lb_with_ls_refs()
+        owned.external_ids[ovn_const.LB_EXT_IDS_VIP_PORT_ID_KEY] = 'vip'
+        self.network.load_balancer = []
+        self.router.load_balancer = [owned]
+        ext = fakes.FakeOvsdbRow.create_one_ovsdb_row(attrs={
+            'name': 'neutron-ext',
+            'ports': [fakes.FakeOvsdbRow.create_one_ovsdb_row(
+                attrs={'name': 'vip'})]})
+        self.helper.ovn_nbdb_api.lookup.side_effect = (
+            lambda table, name: ext if name == 'neutron-ext'
+            else self.network)
+        info = {'network': self.network, 'router': self.router,
+                'is_gw_port': False}
+        for signals, lrp in self._gw_lrps('neutron-ext'):
+            with self.subTest(gw_signals=signals):
+                self.helper._update_lb_to_ls_association.reset_mock()
+                self.router.ports = [lrp]
+                self.helper.lb_create_lrp_assoc(info)
+                self.helper._update_lb_to_ls_association.assert_not_called()
+
+    def test_lb_create_lrp_assoc_replay_does_not_spread(self):
+        # vip -- ra -- transit -- rb -- far -- rc
+        #                                    -- rd
+        # Every LRP is notified as new again on each start of the agent
+        # and on each reconnection that cannot resume: replaying them, in
+        # any order and as often as it may be, must leave the load
+        # balancer on its network, the router on it and that router's
+        # networks.
+        names = ('vip', 'transit', 'far')
+        switches = {
+            n: fakes.FakeOvsdbRow.create_one_ovsdb_row(attrs={
+                'name': 'neutron-%s' % n, 'uuid': n,
+                'load_balancer': [], 'ports': []}) for n in names}
+        topology = {'ra': ('vip', 'transit'), 'rb': ('transit', 'far'),
+                    'rc': ('far',), 'rd': ('far',)}
+        routers = {
+            r: fakes.FakeOvsdbRow.create_one_ovsdb_row(attrs={
+                'name': 'neutron-%s' % r, 'uuid': r, 'load_balancer': [],
+                'ports': [self._lrp('neutron-%s' % n) for n in nets]})
+            for r, nets in topology.items()}
+        by_name = {s.name: s for s in switches.values()}
+        lb = self._lb_with_ls_refs('neutron-vip')
+
+        def add_to_lr(ovn_lb, ovn_lr, *args, **kwargs):
+            # As _add_lb_to_lr_association: the router and its switches.
+            if ovn_lb not in ovn_lr.load_balancer:
+                ovn_lr.load_balancer.append(ovn_lb)
+            for port in ovn_lr.ports:
+                ls = by_name[port.external_ids[
+                    ovn_const.OVN_NETWORK_NAME_EXT_ID_KEY]]
+                if ovn_lb not in ls.load_balancer:
+                    ls.load_balancer.append(ovn_lb)
+
+        def add_to_ls(ovn_lb, network_id=None, **kwargs):
+            ls = switches[network_id]
+            if ovn_lb not in ls.load_balancer:
+                ls.load_balancer.append(ovn_lb)
+
+        self.helper._update_lb_to_lr_association.side_effect = add_to_lr
+        self.helper._update_lb_to_ls_association.side_effect = add_to_ls
+        self.helper.ovn_nbdb_api.lookup.side_effect = (
+            lambda table, name: by_name[name])
+        # The load balancer as created on its VIP network.
+        switches['vip'].load_balancer.append(lb)
+        add_to_lr(lb, routers['ra'])
+
+        events = [(r, n) for r, nets in topology.items() for n in nets]
+        for order in (events, events[::-1], events[1::2] + events[::2]):
+            for r, n in order:
+                self.helper.lb_create_lrp_assoc(
+                    {'router': routers[r], 'network': switches[n],
+                     'is_gw_port': False})
+
+        self.assertEqual(['ra'], [r for r, row in routers.items()
+                                  if lb in row.load_balancer])
+        self.assertEqual(['vip', 'transit'],
+                         [n for n, row in switches.items()
+                          if lb in row.load_balancer])
 
     def test__find_lb_in_ls(self):
         net_lb = self.helper._find_lb_in_ls(self.network)
@@ -9409,7 +9728,7 @@ class TestUnreachableMembers(ovn_base.TestOvnOctaviaBase):
                                        '192.168.242.1/24'])
         network = _Row(load_balancer=[self.lb], name='neutron-net-b',
                        uuid='ls-b')
-        router = _Row(load_balancer=[self.lb], uuid='lr-1')
+        router = _Row(load_balancer=[self.lb], uuid='lr-1', ports=[])
         status = self.helper.lb_create_lrp_assoc(
             {'network': network, 'router': router, 'is_gw_port': False})
         self.assertEqual(
@@ -9490,7 +9809,7 @@ class TestUnreachableMembers(ovn_base.TestOvnOctaviaBase):
                                        '192.168.242.1/24'])
         network = _Row(load_balancer=[self.lb], name='neutron-net-b',
                        uuid='ls-b')
-        router = _Row(load_balancer=[self.lb], uuid='lr-1')
+        router = _Row(load_balancer=[self.lb], uuid='lr-1', ports=[])
         status = self.helper.lb_create_lrp_assoc(
             {'network': network, 'router': router, 'is_gw_port': False})
         self.assertEqual(

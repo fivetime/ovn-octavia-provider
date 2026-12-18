@@ -1,0 +1,8 @@
+---
+fixes:
+  - |
+    Load balancers no longer spread to routers and networks beyond the
+    routers attached to their VIP and member networks when the driver
+    agent starts or reconnects to the OVN Northbound database. Router
+    interfaces added beyond those routers do not receive the load balancer
+    either. Associations that spread before this fix are not removed.
