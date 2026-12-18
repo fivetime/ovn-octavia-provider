@@ -384,8 +384,13 @@ class OvnProviderHelper():
                 self._update_lb_to_lr_association_by_step(
                     nlb, router, delete=True)
 
+        # Another router still on the network keeps there the load balancers
+        # it carries: the network is still routed to their VIPs through it.
+        served = self._lbs_on_other_routers_of_ls(network, router,
+                                                  r_lb | kept)
+
         # Delete all LB on Router from N/W
-        for rlb in r_lb:
+        for rlb in r_lb - served:
             try:
                 self._update_lb_to_ls_association(
                     rlb,
@@ -400,12 +405,41 @@ class OvnProviderHelper():
 
         # A kept load balancer still leaves the detached switch, references
         # included: attached again, the switch gets it back from the router.
-        for klb in kept:
+        for klb in kept - served:
             self._remove_lb_from_detached_ls(klb, network)
 
         # Nothing about a member changed, so no health check event will say
         # that its subnet is no longer routed from the VIP.
         return self._statuses_after_topology_change(nw_lb | r_lb | kept)
+
+    def _lbs_on_other_routers_of_ls(self, ovn_ls, ovn_lr, lbs):
+        """Those of lbs that another router on the switch carries.
+
+        As _add_lb_to_lr_association() takes them from a router to its
+        switches: through an interface that is not a gateway one, of the IP
+        version of the VIP.
+        """
+        served = set()
+        if not lbs:
+            return served
+        # The routers on the switch come from the index of the router
+        # ports: the copy of the Northbound has no command to list them all.
+        for lr in self._find_lrs_of_ls(ovn_ls):
+            if lr.uuid == ovn_lr.uuid:
+                continue
+            switches = {}
+            for lb in (set(lbs) & set(lr.load_balancer)) - served:
+                try:
+                    version = netaddr.IPNetwork(lb.external_ids.get(
+                        ovn_const.LB_EXT_IDS_VIP_KEY)).version
+                except (netaddr.AddrFormatError, TypeError, ValueError):
+                    continue
+                if version not in switches:
+                    switches[version] = self._find_ls_for_lr(
+                        lr, ip_version=version)
+                if ovn_ls.name in switches[version]:
+                    served.add(lb)
+        return served
 
     def _remove_lb_from_detached_ls(self, ovn_lb, ovn_ls):
         try:
@@ -466,8 +500,8 @@ class OvnProviderHelper():
             ovn_const.LB_EXT_IDS_ADDIT_VIP_PORT_ID_KEY, '').split(','))
         return ports - {None, ''}
 
-    def _vip_port_switch(self, port_id):
-        """The name of the logical switch of a VIP port, None if unknown."""
+    def _vip_port_switch_known(self, port_id):
+        """The switch of a VIP port as far as it is known without Neutron."""
         try:
             name = self.ovn_nbdb_api.lookup(
                 'Logical_Switch_Port', port_id).external_ids.get(
@@ -477,7 +511,11 @@ class OvnProviderHelper():
         except idlutils.RowNotFound:
             pass
         # A port never moves to another network.
-        name = self._vip_port_switches.get(port_id)
+        return self._vip_port_switches.get(port_id)
+
+    def _vip_port_switch(self, port_id):
+        """The name of the logical switch of a VIP port, None if unknown."""
+        name = self._vip_port_switch_known(port_id)
         if not name:
             try:
                 name = utils.ovn_name(
@@ -530,16 +568,86 @@ class OvnProviderHelper():
         router_lb, network_lb = (
             found._data['load_balancer'].values.keys()
             for found in (router, network))
-        if strutils.bool_from_string(
-                row.external_ids.get(ovn_const.OVN_ROUTER_IS_EXT_GW)):
-            return network_lb <= router_lb
-        return network_lb == router_lb
+        gateway = strutils.bool_from_string(
+            row.external_ids.get(ovn_const.OVN_ROUTER_IS_EXT_GW))
+        if network_lb <= router_lb and (gateway or router_lb <= network_lb):
+            return True
+        # lb_create_lrp_assoc() leaves a load balancer that is passing by
+        # where it is, so with one of those the two differ for good, and the
+        # port would be a request at every start that ends up doing nothing.
+        # Told here by what the copy has: whatever it would take Neutron to
+        # tell is left to the request.
+        # The references are atoms, the rows of the table are kept by UUID.
+        network_only = {atom.value for atom in network_lb - router_lb}
+        router_only = {atom.value for atom in router_lb - network_lb}
+        names = {network.name}
+        if self._may_be_on_switches(network_only, names, router):
+            return False
+        if gateway:
+            return True
+        names |= {
+            port.external_ids.get(ovn_const.OVN_NETWORK_NAME_EXT_ID_KEY)
+            for port in router.ports
+            if not (port.gateway_chassis or port.ha_chassis_group or
+                    strutils.bool_from_string(port.external_ids.get(
+                        ovn_const.OVN_ROUTER_IS_EXT_GW)))} - {None}
+        return not self._may_be_on_switches(router_only, names, router)
+
+    def _may_be_on_switches(self, lb_uuids, ls_names, router):
+        """Whether _lbs_on_switches() could find any of the load balancers.
+
+        Without asking Neutron: True as well when only Neutron can tell.
+        """
+        if not lb_uuids:
+            return False
+        rows = self.ovn_nbdb_api.tables['Load_Balancer'].rows
+        cidrs = [netaddr.IPNetwork(net)
+                 for port in router.ports
+                 if port.external_ids.get(
+                     ovn_const.OVN_NETWORK_NAME_EXT_ID_KEY) in ls_names
+                 for net in port.networks]
+        for uuid in lb_uuids:
+            lb = rows.get(uuid)
+            if lb is None:
+                return True
+            try:
+                ls_refs = jsonutils.loads(lb.external_ids.get(
+                    ovn_const.LB_EXT_IDS_LS_REFS_KEY) or '{}')
+            except ValueError:
+                ls_refs = {}
+            if ls_names & set(ls_refs):
+                return True
+            for port in self._vip_port_ids(lb):
+                switch = self._vip_port_switch_known(port)
+                if not switch or switch in ls_names:
+                    return True
+            for key, value in lb.external_ids.items():
+                if not key.startswith(ovn_const.LB_EXT_IDS_POOL_PREFIX):
+                    continue
+                for ip, _port, _subnet, _id in self._extract_member_info(
+                        value):
+                    try:
+                        address = netaddr.IPAddress(ip)
+                    except netaddr.AddrFormatError:
+                        continue
+                    if any(address in cidr for cidr in cidrs):
+                        return True
+        return False
 
     def lb_create_lrp_assoc(self, info):
         router_lb = set(info['router'].load_balancer)
         network_lb = set(info['network'].load_balancer)
-        # Add only those lb to routers which are unique to the network
-        for lb in (network_lb - router_lb):
+        # Only the load balancers with a VIP or a member on the network go
+        # to the router. One that is on the switch because another router
+        # put it there must stay where it is: every row of the table is
+        # notified as new again on each start of the agent and on each
+        # reconnection to the Northbound that cannot resume, and the load
+        # balancer would go one router and its switches further each time,
+        # through every transit network, whoever owns them.
+        network_names = {info['network'].name}
+        for lb in (self._lbs_on_switches(network_lb, network_names,
+                                         info['router']) -
+                   router_lb):
             try:
                 self._update_lb_to_lr_association(lb, info['router'])
             except idlutils.RowNotFound:
@@ -557,8 +665,21 @@ class OvnProviderHelper():
             return self._statuses_after_topology_change(
                 network_lb | router_lb)
 
-        # Add those lb to the network which are unique to the router
-        for lb in (router_lb - network_lb):
+        # Likewise, the network only gets the load balancers that are on the
+        # router because of a network of the router itself. The network of
+        # the event counts even if the router row does not list its port yet.
+        # The gateway port is not one of them: as in _find_ls_for_lr() and
+        # _find_lrs_of_ls(), it is left out, so its external CIDR cannot be
+        # matched against the members of a load balancer that is passing by.
+        router_names = network_names | ({
+            port.external_ids.get(ovn_const.OVN_NETWORK_NAME_EXT_ID_KEY)
+            for port in info['router'].ports
+            if not (port.gateway_chassis or port.ha_chassis_group or
+                    strutils.bool_from_string(port.external_ids.get(
+                        ovn_const.OVN_ROUTER_IS_EXT_GW)))} - {None})
+        for lb in (self._lbs_on_switches(router_lb, router_names,
+                                         info['router']) -
+                   network_lb):
             try:
                 self._update_lb_to_ls_association(
                     lb,
@@ -573,6 +694,87 @@ class OvnProviderHelper():
 
         return self._statuses_after_topology_change(
             network_lb | router_lb)
+
+    def _lbs_on_switches(self, lbs, ls_names, router):
+        """Those of lbs with a VIP or a member on one of the switches.
+
+        Told by the switch references of the load balancer or, as a VIP or
+        a member on a provider network leaves none, by its VIP ports and by
+        its members on the router's interfaces there.
+        """
+        found = set()
+        for lb in lbs:
+            try:
+                ls_refs = jsonutils.loads(lb.external_ids.get(
+                    ovn_const.LB_EXT_IDS_LS_REFS_KEY) or '{}')
+            except ValueError:
+                ls_refs = {}
+            if ls_names & set(ls_refs):
+                found.add(lb)
+        rest = set(lbs) - found
+        if not rest:
+            return found
+        # The copy of the Northbound has no ports column of the switches,
+        # so the switch is asked of each VIP port instead.
+        for lb in rest:
+            try:
+                if any(self._vip_port_switch(port) in ls_names
+                       for port in self._vip_port_ids(lb)):
+                    found.add(lb)
+            except Exception:
+                LOG.debug('Could not find the switch of the VIP of load '
+                          'balancer %s', lb.name, exc_info=True)
+        return found | self._lbs_with_member_on(rest - found, ls_names,
+                                                router)
+
+    def _lbs_with_member_on(self, lbs, ls_names, router):
+        """Those of lbs with a member on the router's interface to a switch.
+
+        As _add_member() takes it to the router: the member address is in
+        the subnet of the interface, and that subnet is on the switch, which
+        only Neutron knows (the same CIDR can be on other networks).
+        """
+        cidrs = [(name, netaddr.IPNetwork(net))
+                 for port in router.ports
+                 for name in [port.external_ids.get(
+                     ovn_const.OVN_NETWORK_NAME_EXT_ID_KEY)]
+                 if name in ls_names
+                 for net in port.networks]
+        found = set()
+        if not lbs or not cidrs:
+            return found
+        subnet_switch = {}
+        for lb in lbs:
+            for key, value in lb.external_ids.items():
+                if not key.startswith(ovn_const.LB_EXT_IDS_POOL_PREFIX):
+                    continue
+                for ip, _port, subnet_id, _id in self._extract_member_info(
+                        value):
+                    try:
+                        names = {name for name, cidr in cidrs
+                                 if netaddr.IPAddress(ip) in cidr}
+                    except netaddr.AddrFormatError:
+                        continue
+                    if not names or not subnet_id:
+                        continue
+                    if subnet_id not in subnet_switch:
+                        subnet_switch[subnet_id] = self._subnet_switch(
+                            subnet_id)
+                    if subnet_switch[subnet_id] in names:
+                        found.add(lb)
+                        break
+                if lb in found:
+                    break
+        return found
+
+    def _subnet_switch(self, subnet_id):
+        """Name of the switch of a subnet, or None if it cannot be read."""
+        try:
+            subnet = clients.get_neutron_client().get_subnet(subnet_id)
+        except openstack.exceptions.SDKException:
+            LOG.debug('Could not read subnet %s', subnet_id, exc_info=True)
+            return None
+        return utils.ovn_name(subnet.network_id)
 
     def vip_port_update_handler(self, vip_lp, fip, action):
         """Handler for VirtualIP port updates.

@@ -1,0 +1,7 @@
+---
+fixes:
+  - |
+    Removing a router interface no longer removes a load balancer from the
+    network when another router attached to that network still carries it,
+    which left the clients on that network unable to reach the VIP. See
+    `bug 2180127 <https://bugs.launchpad.net/neutron/+bug/2180127>`_.
