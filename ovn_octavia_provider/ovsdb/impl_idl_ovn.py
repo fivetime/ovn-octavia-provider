@@ -12,12 +12,14 @@
 
 import atexit
 import contextlib
+import uuid as uuidlib
 
 import netaddr
 from neutron_lib import constants as n_const
 from neutron_lib import exceptions as n_exc
 from oslo_log import log
 from oslo_serialization import jsonutils
+from oslo_utils import strutils
 from ovsdbapp.backend import ovs_idl
 from ovsdbapp.backend.ovs_idl import command
 from ovsdbapp.backend.ovs_idl import connection
@@ -33,6 +35,7 @@ from ovn_octavia_provider.common import constants as ovn_const
 from ovn_octavia_provider.common import exceptions as ovn_exc
 from ovn_octavia_provider.common import utils
 from ovn_octavia_provider.i18n import _
+from ovn_octavia_provider.ovsdb import direct
 from ovn_octavia_provider.ovsdb import ovsdb_monitor
 
 
@@ -119,12 +122,12 @@ class LsHasHealthCheckSourceCommand(command.ReadOnlyCommand):
             self.source_ip = source_ip
 
     def run_idl(self, txn):
-        ls = self.api.lookup('Logical_Switch', self.switch)
+        ports = self.api.ls_ports(self.switch, ['name'])
         lbs = self.api.tables['Load_Balancer'].rows
         index = lbs.indexes[IpPortMappingIndex.NAME]
         self.result = False
-        for lsp in ls.ports:
-            value = f'{lsp.name}:{self.source_ip}'
+        for lsp in ports:
+            value = f"{lsp['name']}:{self.source_ip}"
             for uuid in index.get(value):
                 lb = lbs.get(uuid)
                 if lb and lb.health_check:
@@ -147,13 +150,6 @@ class FindByIndexCommand(command.ReadOnlyCommand):
                  for uuid in rows.indexes[self.index.NAME].get(self.value)]
         self.result = [rowview.RowView(row) for row in found
                        if idlutils.row_match(row, self.conditions)]
-
-
-class GetLrsCommand(command.ReadOnlyCommand):
-    def run_idl(self, txn):
-        self.result = [
-            rowview.RowView(item) for item in
-            self.api.tables['Logical_Router'].rows.values()]
 
 
 # NOTE(froyo): remove this class once ovsdbapp manages the IPv6 into [ ]
@@ -293,8 +289,43 @@ class OvsdbNbOvnIdl(nb_impl_idl.OvnNbApiIdlImpl, Backend):
     def lbhc_find_by_health_monitor(self, hm_id):
         return FindByIndexCommand(self, HealthCheckMonitorIndex, hm_id)
 
-    def get_lrs(self):
-        return GetLrsCommand(self)
+    def lrp_find_by_network(self, switch):
+        return FindByIndexCommand(self, RouterPortNetworkIndex, switch)
+
+    def ls_ports(self, switch, columns):
+        """Columns of every port of a logical switch, as a list of dicts.
+
+        Read from the server: the copy only has the ports of the VIPs.
+        """
+        ls = self.lookup('Logical_Switch', switch)
+        return self._read_referenced('Logical_Switch', ls.uuid, 'ports',
+                                     'Logical_Switch_Port', columns)
+
+    def lr_nats(self, router, columns):
+        """Columns of every NAT rule of a logical router, as dicts."""
+        lr = self.lookup('Logical_Router', router)
+        return self._read_referenced('Logical_Router', lr.uuid, 'nat',
+                                     'NAT', columns)
+
+    def _read_referenced(self, table, row_uuid, column, ref_table, columns):
+        timeout = self.ovsdb_connection.timeout
+        remote = self.ovsdb_connection.idl.conn_string
+        uuids = set()
+        for row in direct.read_rows(remote, OvnNbIdlForLb.SCHEMA, table,
+                                    [row_uuid], [column], timeout):
+            uuids |= direct.as_set(row[column])
+        return direct.read_rows(remote, OvnNbIdlForLb.SCHEMA, ref_table,
+                                uuids, columns, timeout)
+
+    def nat_centralize(self, nat_uuid):
+        """Have the gateway serve a floating IP, not the member's host."""
+        direct.transact(
+            self.ovsdb_connection.idl.conn_string, OvnNbIdlForLb.SCHEMA,
+            [{'op': 'update', 'table': 'NAT',
+              'where': direct.where_uuid(nat_uuid),
+              'row': {'external_mac': ['set', []],
+                      'logical_port': ['set', []]}}],
+            self.ovsdb_connection.timeout)
 
     # NOTE(froyo): remove this method once ovsdbapp manages the IPv6 into [ ]
     def lb_del_ip_port_mapping(self, lb_uuid, backend_ip):
@@ -347,6 +378,8 @@ class RowIndex:
     columns = ()
 
     def __init__(self):
+        # {value: uuid}, or a set of them where several rows have the value:
+        # nearly every value is of one row, and some are of thousands.
         self._uuids = {}
 
     @classmethod
@@ -367,26 +400,26 @@ class RowIndex:
 
     def add(self, row):
         for value in self._values(row):
-            uuids = self._uuids.get(value, ())
-            if row.uuid not in uuids:
-                # A tuple, as nearly every value belongs to a single row.
-                # Not for a value that thousands of rows share.
-                self._uuids[value] = uuids + (row.uuid,)
+            held = self._uuids.setdefault(value, row.uuid)
+            if isinstance(held, set):
+                held.add(row.uuid)
+            elif held != row.uuid:
+                self._uuids[value] = {held, row.uuid}
 
     def remove(self, row):
         for value in self._values(row):
-            left = tuple(uuid for uuid in self._uuids.get(value, ())
-                         if uuid != row.uuid)
-            if left:
-                self._uuids[value] = left
-            else:
+            held = self._uuids.get(value)
+            if isinstance(held, set):
+                held.discard(row.uuid)
+            if not held or held == row.uuid:
                 self._uuids.pop(value, None)
 
     def clear(self):
         self._uuids.clear()
 
     def get(self, value):
-        return self._uuids.get(value, ())
+        held = self._uuids.get(value, ())
+        return (held,) if isinstance(held, uuidlib.UUID) else tuple(held)
 
 
 def _map_value(datum, key):
@@ -455,6 +488,24 @@ class HealthCheckMonitorIndex(RowIndex):
         return [hm_id] if hm_id else []
 
 
+class RouterPortNetworkIndex(RowIndex):
+    """Router interfaces by the name of the switch of their network.
+
+    Not the gateways: nobody asks for those, and an external network has one
+    of every router.
+    """
+    TABLE = 'Logical_Router_Port'
+    COLUMN = 'external_ids'
+    NAME = 'router_port_network'
+
+    @staticmethod
+    def values(datum):
+        network = _map_value(datum, ovn_const.OVN_NETWORK_NAME_EXT_ID_KEY)
+        gateway = strutils.bool_from_string(
+            _map_value(datum, ovn_const.OVN_ROUTER_IS_EXT_GW))
+        return [utils.ovn_name(network)] if network and not gateway else []
+
+
 class ServiceMonitorPortIndex(RowIndex):
     """Service monitors by the logical port they probe."""
     TABLE = 'Service_Monitor'
@@ -467,10 +518,7 @@ class ServiceMonitorPortIndex(RowIndex):
 
 
 class ServiceMonitorChassisIndex(RowIndex):
-    """Service monitors by the chassis that probes them.
-
-    Thousands of rows share a chassis, so they are kept in a set.
-    """
+    """Service monitors by the chassis that probes them."""
     TABLE = 'Service_Monitor'
     COLUMN = 'chassis_name'
     NAME = 'service_monitor_chassis'
@@ -479,60 +527,135 @@ class ServiceMonitorChassisIndex(RowIndex):
     def values(datum):
         return [atom.value for atom in datum.values]
 
-    def add(self, row):
-        for value in self._values(row):
-            self._uuids.setdefault(value, set()).add(row.uuid)
 
-    def remove(self, row):
-        for value in self._values(row):
-            uuids = self._uuids.get(value)
-            if uuids is not None:
-                uuids.discard(row.uuid)
-                if not uuids:
-                    del self._uuids[value]
+def _register(helper, tables):
+    """Have the copy hold those columns of those tables the server has.
 
-    def get(self, value):
-        return tuple(self._uuids.get(value, ()))
+    What is not listed cannot be read from the copy: a column, or a
+    reference to a row of a table, raises AttributeError.
+    """
+    schema = helper.schema_json['tables']
+    for table, columns in tables.items():
+        if table in schema:
+            helper.register_columns(
+                table, [column for column in columns
+                        if column in schema[table]['columns']])
 
 
 class OvnNbIdlForLb(ovsdb_monitor.OvnIdl):
-    SCHEMA = "OVN_Northbound"
-    TABLES = ('Logical_Switch', 'Load_Balancer', 'Load_Balancer_Health_Check',
-              'Logical_Router', 'Logical_Switch_Port', 'Logical_Router_Port',
-              'Logical_Router_Static_Route',
-              'Gateway_Chassis', 'NAT', 'HA_Chassis_Group', 'NB_Global')
+    """What the provider keeps of the Northbound, one copy per process.
 
-    def __init__(self, event_lock_name=None, notifier=True):
+    In a large cloud nearly everything in there is the ports and NAT rules
+    of others, and holding them is most of what starting takes.
+    """
+    SCHEMA = "OVN_Northbound"
+    TABLES = {
+        'Logical_Switch': ('name', 'external_ids', 'load_balancer'),
+        'Logical_Switch_Port': ('name', 'external_ids'),
+        'Load_Balancer': ('name', 'vips', 'protocol', 'external_ids',
+                          'health_check', 'ip_port_mappings',
+                          'selection_fields', 'options'),
+        'Load_Balancer_Health_Check': ('vip', 'options', 'external_ids'),
+        'Logical_Router': ('name', 'external_ids', 'load_balancer', 'ports',
+                           'static_routes'),
+        'Logical_Router_Port': ('name', 'networks', 'external_ids',
+                                'gateway_chassis', 'ha_chassis_group'),
+        'Logical_Router_Static_Route': ('ip_prefix',),
+        # Only whether a router port has any.
+        'Gateway_Chassis': ('name',),
+        'HA_Chassis_Group': ('name',),
+        'NB_Global': ('external_ids',),
+    }
+    VIP_PORTS = [['external_ids', 'includes', ['map', [
+        [ovn_const.OVN_DEVICE_OWNER_EXT_ID_KEY, ovn_const.OVN_LB_VIP_PORT]]]]]
+
+    def __init__(self, event_lock=None, notifier=True):
         self.conn_string = config.get_ovn_nb_connection()
         ovsdb_monitor.check_and_set_ssl_files(self.SCHEMA)
         helper = self._get_ovsdb_helper(self.conn_string)
-        for table in OvnNbIdlForLb.TABLES:
-            helper.register_table(table)
+        _register(helper, self.TABLES)
         super().__init__(
             driver=None, remote=self.conn_string, schema=helper,
-            notifier=notifier)
+            notifier=notifier, event_lock=event_lock)
         for index in (IpPortMappingIndex, PoolKeyIndex, LbHealthMonitorIndex,
-                      HealthCheckMonitorIndex):
+                      HealthCheckMonitorIndex, RouterPortNetworkIndex):
             index.install(self)
-        self.event_lock_name = event_lock_name
-        if self.event_lock_name:
-            self.set_lock(self.event_lock_name)
+        if self._vip_ports_marked():
+            self.cond_change('Logical_Switch_Port', self.VIP_PORTS)
+
+    def _vip_ports_marked(self):
+        """Whether the VIP ports are known by their device_owner.
+
+        Those made before 2026-04 get it from a maintenance task. Until it
+        is done every port is taken, as leaving a VIP port out would lose
+        the changes of its floating IP.
+        """
+        key = ovn_const.OVN_MAINTENANCE_KEY_PREFIX + 'vip-port-owner'
+        try:
+            results = direct.transact(
+                self.conn_string, self.SCHEMA,
+                [{'op': 'select', 'table': 'NB_Global', 'where': [],
+                  'columns': ['external_ids']}],
+                config.get_ovn_ovsdb_timeout())
+            done = any(direct.to_python(row['external_ids']).get(key) ==
+                       'done' for row in results[0]['rows'])
+        except direct.DirectError as e:
+            LOG.warning('Could not tell whether all the VIP ports have their '
+                        'device owner: %s', e)
+            done = False
+        if not done:
+            LOG.info('The VIP ports may not have their device owner yet, '
+                     'keeping a copy of every port until the next start')
+        return done
 
     @utils.retry()
     def _get_ovsdb_helper(self, connection_string):
         return idlutils.get_schema_helper(connection_string, self.SCHEMA)
 
 
+class OvnNbIdlForEventLock(ovsdb_monitor.OvnIdl):
+    """Holds the event lock on a connection of its own, with no data.
+
+    python-ovs refuses to commit on a connection that waits for a lock, and
+    the agent without it still writes.
+    """
+    SCHEMA = OvnNbIdlForLb.SCHEMA
+
+    def __init__(self, event_lock_name):
+        self.conn_string = config.get_ovn_nb_connection()
+        ovsdb_monitor.check_and_set_ssl_files(self.SCHEMA)
+        helper = self._get_ovsdb_helper(self.conn_string)
+        _register(helper, {'NB_Global': ('external_ids',)})
+        super().__init__(driver=None, remote=self.conn_string, schema=helper,
+                         notifier=False)
+        self.event_lock_name = event_lock_name
+        self.set_lock(event_lock_name)
+
+    @utils.retry()
+    def _get_ovsdb_helper(self, connection_string):
+        return idlutils.get_schema_helper(connection_string, self.SCHEMA)
+
+    def start(self):
+        self.conn = connection.Connection(
+            self, timeout=config.get_ovn_ovsdb_timeout())
+        self.conn.start()
+
+    def stop(self):
+        self.conn.stop(timeout=config.get_ovn_ovsdb_timeout())
+
+
 class OvnSbIdlForLb(ovsdb_monitor.OvnIdl):
     SCHEMA = "OVN_Southbound"
-    TABLES = ('Load_Balancer', 'Service_Monitor')
+    TABLES = {
+        'Service_Monitor': ('logical_port', 'ip', 'port', 'protocol',
+                            'src_ip', 'status', 'chassis_name', 'remote'),
+    }
 
     def __init__(self, event_lock_name=None):
         self.conn_string = config.get_ovn_sb_connection()
         ovsdb_monitor.check_and_set_ssl_files(self.SCHEMA)
         helper = self._get_ovsdb_helper(self.conn_string)
-        for table in OvnSbIdlForLb.TABLES:
-            helper.register_table(table)
+        _register(helper, self.TABLES)
         super().__init__(
             driver=None, remote=self.conn_string, schema=helper)
         ServiceMonitorPortIndex.install(self)

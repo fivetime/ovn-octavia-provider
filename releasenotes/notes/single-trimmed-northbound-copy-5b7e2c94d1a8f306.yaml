@@ -1,0 +1,23 @@
+---
+upgrade:
+  - |
+    The copy of the OVN Northbound the provider keeps only has the logical
+    switch ports whose ``device_owner`` is ``ovn-lb:vip``, once the one-off
+    maintenance task that sets it on the VIP ports created by older versions
+    is done. Until the first start after that every port is still kept. An
+    hourly task sets it again on the VIP ports created by the provider that
+    lost it.
+fixes:
+  - |
+    When the driver agent had to load the OVN Northbound or Southbound again,
+    as after a disconnection during which more changed than the server
+    remembers, every row was handled as a new one, and those deleted meanwhile
+    were not handled at all. Now only what changed is.
+other:
+  - |
+    The driver agent starts in a fraction of the time, and takes less memory,
+    when OVN has many load balancers, ports and routers. It keeps a single
+    copy of the Northbound instead of two, with only the tables and columns it
+    uses. The ports and NAT rules of others are read from the server when they
+    are needed, by UUID, and the router ports and load balancers found at the
+    start are only handled when there is something to do for them.

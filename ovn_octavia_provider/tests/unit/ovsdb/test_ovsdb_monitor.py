@@ -12,6 +12,7 @@
 #    under the License.
 #
 
+import gc
 from unittest import mock
 
 from oslo_config import cfg
@@ -86,3 +87,132 @@ class TestOvsdbMonitor(testscenarios.WithScenarios,
         self.mock_stream.ssl_set_private_key_file.assert_not_called()
         self.mock_stream.ssl_set_certificate_file.assert_not_called()
         self.mock_stream.ssl_set_ca_cert_file.assert_not_called()
+
+
+class TestHeldEvents(base_test.TestOvnOctaviaBase):
+
+    def setUp(self):
+        super().setUp()
+        self.handler = ovsdb_monitor.OvnDbNotifyHandler(None)
+        self.put = mock.patch.object(
+            self.handler.notifications, 'put').start()
+        self.frozen = mock.patch.object(
+            ovsdb_monitor.idlutils, 'frozen_row',
+            side_effect=lambda row: mock.Mock(is_copy_of=row.name)).start()
+        self.event = mock.Mock(table='t', priority=20,
+                               events=('create', 'update'))
+        self.event.matches.side_effect = lambda event, row, old: (
+            event in self.event.events and row.name != 'other')
+        self.handler.watch_event(self.event)
+
+    def notify(self, event, name, table='t'):
+        row = mock.Mock(_table=mock.Mock())
+        row.name, row._table.name = name, table
+        self.handler.notify(event, row)
+
+    def passed(self):
+        return [(call.args[0][1], call.args[0][2].is_copy_of)
+                for call in self.put.call_args_list]
+
+    def test_in_order(self):
+        self.handler.hold()
+        for event, name in (('create', 'a'), ('update', 'b'),
+                            ('create', 'other'), ('delete', 'a')):
+            self.notify(event, name)
+        self.assertEqual([], self.passed())
+        self.handler.release(lambda row: False)
+        self.notify('create', 'c')
+        self.assertEqual([('create', 'a'), ('update', 'b'), ('create', 'c')],
+                         self.passed())
+
+    def test_settled(self):
+        self.handler.hold()
+        for event, name in (('create', 'a'), ('create', 'b'),
+                            ('update', 'a')):
+            self.notify(event, name)
+        # A new row is for what it holds in the end, the others are not.
+        self.assertEqual(1, self.frozen.call_count)
+        self.assertEqual(1, self.event.matches.call_count)
+        self.handler.release(lambda row: row.name == 'a')
+        self.assertEqual([('create', 'b'), ('update', 'a')], self.passed())
+
+    def test_new_rows_for_no_event(self):
+        self.event.events = ('update',)
+        self.handler.hold()
+        self.notify('create', 'a')
+        self.notify('create', 'a', table='another')
+        self.assertEqual([], self.handler._held)
+        self.handler.release(self.fail)
+
+    def test_events_during_the_release(self):
+        self.handler.hold()
+        self.notify('create', 'a')
+        self.notify('create', 'b')
+
+        def settled(row):
+            if row.name == 'a':
+                self.notify('update', 'c')
+            return False
+        self.handler.release(settled)
+        self.assertEqual([('create', 'a'), ('create', 'b'), ('update', 'c')],
+                         self.passed())
+
+    def test_a_row_that_cannot_be_read(self):
+        self.handler.hold()
+        for name in ('a', 'b'):
+            self.notify('create', name)
+        self.handler.release(mock.Mock(side_effect=[AssertionError, False]))
+        self.assertEqual([('create', 'b')], self.passed())
+
+    def test_only_what_is_for_an_event_is_copied(self):
+        self.notify('create', 'other')
+        self.frozen.assert_not_called()
+        self.put.assert_not_called()
+
+
+class TestNoGarbageCollection(base_test.TestOvnOctaviaBase):
+
+    def setUp(self):
+        super().setUp()
+        self.addCleanup(gc.enable)
+        gc.enable()
+        self.no_gc = ovsdb_monitor._NoGarbageCollection()
+        mock.patch.object(ovsdb_monitor, 'NO_GC', self.no_gc).start()
+
+    def test_until_the_last_connection_is_loaded(self):
+        self.no_gc.start()
+        self.no_gc.start()
+        self.no_gc.stop()
+        self.assertFalse(gc.isenabled())
+        self.no_gc.stop()
+        self.assertTrue(gc.isenabled())
+
+    def test_left_off_when_it_was(self):
+        gc.disable()
+        self.no_gc.start()
+        self.no_gc.stop()
+        self.assertFalse(gc.isenabled())
+
+    def test_a_load(self):
+        class Idl(ovsdb_monitor.OvnIdl):
+            def post_connect(self):
+                pass
+        with mock.patch.object(ovsdb_monitor.connection.OvsdbIdl, '__init__'):
+            idl = Idl(None, None, None, notifier=False)
+        idl.state, seen = None, []
+
+        def run(idl):
+            seen.append('on' if gc.isenabled() else 'off')
+            if len(seen) == 2:
+                idl.state = idl.IDL_S_MONITORING
+            if len(seen) == 4:
+                raise ValueError
+        with mock.patch.object(ovsdb_monitor.connection.OvsdbIdl, 'run',
+                               autospec=True, side_effect=run):
+            for _ in range(3):
+                idl.run()
+                self.assertTrue(gc.isenabled())
+            idl._loading = True
+            self.assertRaises(ValueError, idl.run)
+        self.assertEqual('off off on off'.split(), seen)
+        self.assertTrue(gc.isenabled())

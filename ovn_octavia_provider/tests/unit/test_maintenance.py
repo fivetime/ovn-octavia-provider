@@ -31,7 +31,7 @@ class TestDBInconsistenciesPeriodics(ovn_base.TestOvnOctaviaBase):
     def setUp(self):
         ovn_conf.register_opts()
         super(TestDBInconsistenciesPeriodics, self).setUp()
-        self.maint = maintenance.DBInconsistenciesPeriodics()
+        self.maint = maintenance.DBInconsistenciesPeriodics(mock.Mock())
         self.ovn_nbdb_api = mock.patch.object(self.maint, 'ovn_nbdb_api')
         self.ovn_nbdb_api.start()
 
@@ -113,8 +113,8 @@ class TestDBInconsistenciesPeriodics(ovn_base.TestOvnOctaviaBase):
             mock.call().update_port('foo1', **expected_dict_1),
             mock.call().update_port('foo2', **expected_dict_2)]
         net_cli.assert_has_calls(expected_call)
-        self.maint.ovn_nbdb_api.db_find_rows.assert_called_once_with(
-            "Logical_Switch_Port", ("name", "=", 'foo1'))
+        self.maint.ovn_nbdb_api.ls_ports.assert_called_once_with(
+            f'neutron-{ovn_lb_hm_ports[1].network_id}', ['name', 'type'])
 
     @mock.patch('ovn_octavia_provider.common.clients.get_neutron_client')
     def test_change_device_owner_lb_hm_ports_neutron_version_doesnt_match(
@@ -137,12 +137,9 @@ class TestDBInconsistenciesPeriodics(ovn_base.TestOvnOctaviaBase):
                     'name': 'ovn-lb-hm-foo2'})]
 
         net_cli.return_value.ports.return_value = ovn_lb_hm_ports
-        self.maint.ovn_nbdb_api.db_find_rows.return_value.\
-            execute.return_value = [
-                fakes.FakeOvsdbRow.create_one_ovsdb_row(
-                    attrs={
-                        'id': 'uuid-foo',
-                        'type': 'foo'})]
+        self.maint.ovn_nbdb_api.ls_ports.return_value = [
+            {'name': 'other', 'type': 'localport'},
+            {'name': 'foo1', 'type': 'foo'}]
         self.maint.change_device_owner_lb_hm_ports()
         expected_dict_change = {
             'device_owner': ovn_const.OVN_LB_HM_PORT_DISTRIBUTED,
@@ -158,8 +155,8 @@ class TestDBInconsistenciesPeriodics(ovn_base.TestOvnOctaviaBase):
             mock.call().update_port('foo1', **expected_dict_change),
             mock.call().update_port('foo1', **expected_dict_rollback)]
         net_cli.assert_has_calls(expected_call)
-        self.maint.ovn_nbdb_api.db_find_rows.assert_called_once_with(
-            "Logical_Switch_Port", ("name", "=", 'foo1'))
+        self.maint.ovn_nbdb_api.ls_ports.assert_called_once_with(
+            f'neutron-{ovn_lb_hm_ports[1].network_id}', ['name', 'type'])
 
     @mock.patch('ovn_octavia_provider.common.clients.get_neutron_client')
     def test_change_device_owner_lb_hm_ports_no_ports_to_change(self, net_cli):
@@ -173,7 +170,7 @@ class TestDBInconsistenciesPeriodics(ovn_base.TestOvnOctaviaBase):
             mock.call().ports(device_owner=n_const.DEVICE_OWNER_DISTRIBUTED),
         ]
         net_cli.assert_has_calls(expected_call)
-        self.maint.ovn_nbdb_api.db_find_rows.assert_not_called()
+        self.maint.ovn_nbdb_api.ls_ports.assert_not_called()
 
     @mock.patch('ovn_octavia_provider.common.clients.get_neutron_client')
     def test_add_device_owner_lb_vip_ports(self, net_cli):
@@ -306,6 +303,41 @@ class TestDBInconsistenciesPeriodics(ovn_base.TestOvnOctaviaBase):
 
         net_cli.return_value.get_port.assert_not_called()
         net_cli.return_value.update_port.assert_not_called()
+
+    @mock.patch('ovn_octavia_provider.common.clients.get_neutron_client')
+    def test_check_vip_ports(self, net_cli):
+        def row(name, port=None, *additional):
+            row = mock.Mock(external_ids={
+                ovn_const.LB_EXT_IDS_VIP_PORT_ID_KEY: port,
+                ovn_const.LB_EXT_IDS_ADDIT_VIP_PORT_ID_KEY:
+                    ','.join(additional)})
+            row.name = name
+            return row
+        rows = {'Logical_Switch_Port': [row('known')],
+                'Load_Balancer': [row('a', 'known'),
+                                  row('b', 'known', 'bare', 'new'),
+                                  row('c', 'of-a-user')]}
+        self.maint.ovn_nbdb_api.db_list_rows.side_effect = lambda table: (
+            mock.Mock(**{'execute.return_value': rows[table]}))
+        ports = {}
+        for port_id, owner, device, prefix in (
+                ('bare', '', '', ovn_const.LB_VIP_ADDIT_PORT_PREFIX),
+                ('new', ovn_const.OVN_LB_VIP_PORT, 'lb-b',
+                 ovn_const.LB_VIP_ADDIT_PORT_PREFIX),
+                ('of-a-user', '', '', 'mine')):
+            ports[port_id] = mock.Mock(id=port_id, device_owner=owner,
+                                       device_id=device)
+            ports[port_id].name = prefix
+        net_cli.return_value.get_port.side_effect = ports.get
+        for _ in range(2):
+            self.maint.check_vip_ports()
+        net_cli.return_value.update_port.assert_called_with(
+            'bare', device_owner=ovn_const.OVN_LB_VIP_PORT, device_id='lb-b')
+        # One that a user made is asked about once.
+        self.assertEqual(
+            ['bare', 'new', 'of-a-user', 'bare', 'new'],
+            [call.args[0] for call in
+             net_cli.return_value.get_port.call_args_list])
 
     def test_format_ip_port_mappings_ipv6_no_ip_port_mappings_to_change(self):
         self.maint.ovn_nbdb_api.db_find_rows.return_value.\

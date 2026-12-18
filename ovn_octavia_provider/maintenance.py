@@ -21,12 +21,11 @@ from neutron_lib import constants as n_const
 import openstack
 from oslo_config import cfg
 from oslo_log import log as logging
-from ovsdbapp.backend.ovs_idl import connection
 
 from ovn_octavia_provider.common import clients
 from ovn_octavia_provider.common import config as ovn_conf
 from ovn_octavia_provider.common import constants as ovn_const
-from ovn_octavia_provider.ovsdb import impl_idl_ovn
+from ovn_octavia_provider.common import utils
 
 CONF = cfg.CONF  # Gets Octavia Conf as it runs under o-api domain
 
@@ -63,11 +62,10 @@ class MaintenanceThread(object):
 
 class DBInconsistenciesPeriodics(object):
 
-    def __init__(self):
-        self.ovn_nbdb = impl_idl_ovn.OvnNbIdlForLb()
-        c = connection.Connection(self.ovn_nbdb,
-                                  ovn_conf.get_ovn_ovsdb_timeout())
-        self.ovn_nbdb_api = impl_idl_ovn.OvsdbNbOvnIdl(c)
+    def __init__(self, ovn_nbdb_api):
+        self.ovn_nbdb_api = ovn_nbdb_api
+        # The VIP ports that users made, which are not to be changed.
+        self._user_vip_ports = set()
 
     def _done(self, task):
         """Whether a one-off task has finished, on any agent, ever.
@@ -124,10 +122,11 @@ class DBInconsistenciesPeriodics(object):
                 # updated or that the user has forgotten to update Neutron to a
                 # version that supports this change
                 if check_neutron_support_new_device_owner:
-                    port_ovn = self.ovn_nbdb_api.db_find_rows(
-                        "Logical_Switch_Port", ("name", "=", port.id)).execute(
-                        check_error=True)
-                    if len(port_ovn) and port_ovn[0].type != 'localport':
+                    port_types = [
+                        lsp['type'] for lsp in self.ovn_nbdb_api.ls_ports(
+                            utils.ovn_name(port.network_id), ['name', 'type'])
+                        if lsp['name'] == port.id]
+                    if port_types and port_types[0] != 'localport':
                         LOG.debug('Maintenance task: port %s updated but '
                                   'looks like Neutron does not support this '
                                   'new device_owner, or maybe is updating '
@@ -182,76 +181,85 @@ class DBInconsistenciesPeriodics(object):
                   'for OVN LB VIP ports.')
         if self._done('vip-port-owner'):
             raise periodics.NeverAgain()
-        neutron_client = clients.get_neutron_client()
-        ovn_lbs = self.ovn_nbdb_api.db_list_rows(
-            'Load_Balancer').execute(check_error=True)
-
-        for ovn_lb in ovn_lbs:
-            lb_id = ovn_lb.name
-            if not lb_id:
-                continue
-            expected_device_id = f'lb-{lb_id}'
-            expected_device_owner = ovn_const.OVN_LB_VIP_PORT
-
-            port_ids = []
-            vip_port_id = ovn_lb.external_ids.get(
-                ovn_const.LB_EXT_IDS_VIP_PORT_ID_KEY)
-            if vip_port_id:
-                port_ids.append(vip_port_id)
-            addit_vip_port_ids = ovn_lb.external_ids.get(
-                ovn_const.LB_EXT_IDS_ADDIT_VIP_PORT_ID_KEY, '')
-            if addit_vip_port_ids:
-                port_ids.extend(
-                    [p for p in addit_vip_port_ids.split(',') if p])
-
-            for port_id in port_ids:
-                try:
-                    port = neutron_client.get_port(port_id)
-                except openstack.exceptions.ResourceNotFound:
-                    LOG.debug('Maintenance task: VIP port %s no longer '
-                              'exists, skipping', port_id)
-                    continue
-
-                if (port.device_owner == expected_device_owner and
-                        port.device_id == expected_device_id):
-                    continue
-
-                if not port.name.startswith(
-                        ovn_const.LB_VIP_PORT_PREFIX):
-                    LOG.debug(
-                        'Maintenance task: VIP port %(port)s for LB '
-                        '%(lb)s is user-provided (name=%(name)s), '
-                        'not backfilling',
-                        {'port': port.id, 'lb': lb_id,
-                         'name': port.name})
-                    continue
-
-                if port.device_id and port.device_id != expected_device_id:
-                    # Something else already claimed this port (e.g. a
-                    # Nova instance through the very misuse this fix
-                    # prevents). Do not silently overwrite it; leave it
-                    # for the operator to inspect.
-                    LOG.warning(
-                        'Maintenance task: VIP port %(port)s for LB '
-                        '%(lb)s has unexpected device_id %(did)s, not '
-                        'backfilling',
-                        {'port': port.id, 'lb': lb_id,
-                         'did': port.device_id})
-                    continue
-
-                LOG.debug('Maintenance task: setting device_owner=%s and '
-                          'device_id=%s on VIP port %s',
-                          expected_device_owner, expected_device_id,
-                          port.id)
-                neutron_client.update_port(
-                    port.id,
-                    device_owner=expected_device_owner,
-                    device_id=expected_device_id)
+        for ovn_lb in self.ovn_nbdb_api.db_list_rows(
+                'Load_Balancer').execute(check_error=True):
+            for port_id in self._vip_port_ids(ovn_lb):
+                self._add_device_owner(ovn_lb.name, port_id)
 
         LOG.debug('Maintenance task: device_owner and device_id checked '
                   'for OVN LB VIP ports.')
         self._mark_done('vip-port-owner')
         raise periodics.NeverAgain()
+
+    @periodics.periodic(spacing=3600)
+    def check_vip_ports(self):
+        """Give their device_owner back to the VIP ports without it.
+
+        The copy of the Northbound has the ports with the device_owner of a
+        VIP, so the changes of the floating IP of one without it are missed.
+        """
+        # NOTE: a port too new to be there has its device_owner in Neutron.
+        known = {row.name for row in self.ovn_nbdb_api.db_list_rows(
+            'Logical_Switch_Port').execute(check_error=True)}
+        for ovn_lb in self.ovn_nbdb_api.db_list_rows(
+                'Load_Balancer').execute(check_error=True):
+            for port_id in self._vip_port_ids(ovn_lb):
+                if port_id not in known and (
+                        port_id not in self._user_vip_ports):
+                    self._add_device_owner(ovn_lb.name, port_id)
+
+    @staticmethod
+    def _vip_port_ids(ovn_lb):
+        if not ovn_lb.name:
+            return []
+        port_ids = ovn_lb.external_ids.get(
+            ovn_const.LB_EXT_IDS_ADDIT_VIP_PORT_ID_KEY, '').split(',')
+        port_ids.insert(0, ovn_lb.external_ids.get(
+            ovn_const.LB_EXT_IDS_VIP_PORT_ID_KEY))
+        return [port_id for port_id in port_ids if port_id]
+
+    def _add_device_owner(self, lb_id, port_id):
+        neutron_client = clients.get_neutron_client()
+        expected_device_id = f'lb-{lb_id}'
+        expected_device_owner = ovn_const.OVN_LB_VIP_PORT
+        try:
+            port = neutron_client.get_port(port_id)
+        except openstack.exceptions.ResourceNotFound:
+            LOG.debug('Maintenance task: VIP port %s no longer '
+                      'exists, skipping', port_id)
+            return
+
+        if (port.device_owner == expected_device_owner and
+                port.device_id == expected_device_id):
+            return
+
+        if not port.name.startswith(ovn_const.LB_VIP_PORT_PREFIX):
+            LOG.debug('Maintenance task: VIP port %(port)s for LB '
+                      '%(lb)s is user-provided (name=%(name)s), '
+                      'not backfilling',
+                      {'port': port.id, 'lb': lb_id, 'name': port.name})
+            self._user_vip_ports.add(port_id)
+            return
+
+        if port.device_id and port.device_id != expected_device_id:
+            # Something else already claimed this port (e.g. a
+            # Nova instance through the very misuse this fix
+            # prevents). Do not silently overwrite it; leave it
+            # for the operator to inspect.
+            LOG.warning('Maintenance task: VIP port %(port)s for LB '
+                        '%(lb)s has unexpected device_id %(did)s, not '
+                        'backfilling',
+                        {'port': port.id, 'lb': lb_id,
+                         'did': port.device_id})
+            return
+
+        LOG.debug('Maintenance task: setting device_owner=%s and '
+                  'device_id=%s on VIP port %s',
+                  expected_device_owner, expected_device_id, port.id)
+        neutron_client.update_port(
+            port.id,
+            device_owner=expected_device_owner,
+            device_id=expected_device_id)
 
     # TODO(froyo): Remove this in the Caracal+4 cycle
     @periodics.periodic(spacing=600, run_immediately=True)
