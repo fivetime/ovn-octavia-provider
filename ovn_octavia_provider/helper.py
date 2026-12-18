@@ -577,8 +577,11 @@ class OvnProviderHelper():
         # port would be a request at every start that ends up doing nothing.
         # Told here by what the copy has: whatever it would take Neutron to
         # tell is left to the request.
+        # The references are atoms, the rows of the table are kept by UUID.
+        network_only = {atom.value for atom in network_lb - router_lb}
+        router_only = {atom.value for atom in router_lb - network_lb}
         names = {network.name}
-        if self._may_be_on_switches(network_lb - router_lb, names, router):
+        if self._may_be_on_switches(network_only, names, router):
             return False
         if gateway:
             return True
@@ -588,8 +591,7 @@ class OvnProviderHelper():
             if not (port.gateway_chassis or port.ha_chassis_group or
                     strutils.bool_from_string(port.external_ids.get(
                         ovn_const.OVN_ROUTER_IS_EXT_GW)))} - {None}
-        return not self._may_be_on_switches(router_lb - network_lb, names,
-                                            router)
+        return not self._may_be_on_switches(router_only, names, router)
 
     def _may_be_on_switches(self, lb_uuids, ls_names, router):
         """Whether _lbs_on_switches() could find any of the load balancers.

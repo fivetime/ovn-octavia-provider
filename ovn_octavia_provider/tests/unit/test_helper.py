@@ -16,6 +16,7 @@ from concurrent import futures
 import copy
 import time
 from unittest import mock
+import uuid
 
 from neutron_lib import constants as n_const
 from octavia_lib.api.drivers import data_models
@@ -25,6 +26,8 @@ import openstack
 from oslo_serialization import jsonutils
 from oslo_utils import timeutils
 from oslo_utils import uuidutils
+from ovs.db import data as ovs_data
+from ovs.db import types as ovs_types
 from ovsdbapp.backend.ovs_idl import idlutils
 from ovsdbapp.schema.ovn_northbound import commands as cmd
 
@@ -10484,6 +10487,7 @@ class TestSettled(ovn_base.TestOvnOctaviaBase):
             self.helper, '_get_nw_router_info_on_interface_event',
             return_value=(self.router, self.network)).start()
         self.lbs = {}
+        self.uuids = {}
         self.helper.ovn_nbdb_api.tables = {
             'Load_Balancer': _Row(rows=self.lbs)}
         self.vip_ports = {}
@@ -10503,22 +10507,31 @@ class TestSettled(ovn_base.TestOvnOctaviaBase):
                 ovn_const.OVN_NETWORK_NAME_EXT_ID_KEY: self.vip_ports[name]})
         raise idlutils.RowNotFound(table=table, col='name', match=name)
 
-    def _lb(self, uuid, ls_refs=(), vip_on='neutron-elsewhere',
+    def _uuid(self, name):
+        return self.uuids.setdefault(name, uuid.uuid4())
+
+    def _lb(self, name, ls_refs=(), vip_on='neutron-elsewhere',
             member=None):
         """A load balancer of the copy, by default one that is elsewhere."""
         external_ids = {
             ovn_const.LB_EXT_IDS_LS_REFS_KEY: jsonutils.dumps(
-                {name: 1 for name in ls_refs}),
-            ovn_const.LB_EXT_IDS_VIP_PORT_ID_KEY: f'vip-{uuid}'}
+                {ls_name: 1 for ls_name in ls_refs}),
+            ovn_const.LB_EXT_IDS_VIP_PORT_ID_KEY: f'vip-{name}'}
         if vip_on:
-            self.vip_ports[f'vip-{uuid}'] = vip_on
+            self.vip_ports[f'vip-{name}'] = vip_on
         if member:
             external_ids['pool_p1'] = f'member_m1_{member}:80_subnet-1'
-        self.lbs[uuid] = _Row(name=uuid, external_ids=external_ids)
+        # The rows of a table are kept by UUID.
+        self.lbs[self._uuid(name)] = _Row(name=name,
+                                          external_ids=external_ids)
 
     def settled(self, router, network, gateway=False):
+        # As the IDL holds them: the references of a row are atoms, which
+        # are not equal to the UUID they carry.
         for row, lbs in ((self.router, router), (self.network, network)):
-            row._data = {'load_balancer': _Row(values=dict.fromkeys(lbs))}
+            row._data = {'load_balancer': _Row(values={
+                ovs_data.Atom(ovs_types.UuidType, self._uuid(name)): None
+                for name in lbs})}
         return self.helper.settled(_Row(
             _table=_Row(name='Logical_Router_Port'), external_ids={
                 ovn_const.OVN_ROUTER_IS_EXT_GW: str(gateway)}))
