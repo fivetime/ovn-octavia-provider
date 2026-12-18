@@ -500,8 +500,8 @@ class OvnProviderHelper():
             ovn_const.LB_EXT_IDS_ADDIT_VIP_PORT_ID_KEY, '').split(','))
         return ports - {None, ''}
 
-    def _vip_port_switch(self, port_id):
-        """The name of the logical switch of a VIP port, None if unknown."""
+    def _vip_port_switch_known(self, port_id):
+        """The switch of a VIP port as far as it is known without Neutron."""
         try:
             name = self.ovn_nbdb_api.lookup(
                 'Logical_Switch_Port', port_id).external_ids.get(
@@ -511,7 +511,11 @@ class OvnProviderHelper():
         except idlutils.RowNotFound:
             pass
         # A port never moves to another network.
-        name = self._vip_port_switches.get(port_id)
+        return self._vip_port_switches.get(port_id)
+
+    def _vip_port_switch(self, port_id):
+        """The name of the logical switch of a VIP port, None if unknown."""
+        name = self._vip_port_switch_known(port_id)
         if not name:
             try:
                 name = utils.ovn_name(
@@ -564,10 +568,69 @@ class OvnProviderHelper():
         router_lb, network_lb = (
             found._data['load_balancer'].values.keys()
             for found in (router, network))
-        if strutils.bool_from_string(
-                row.external_ids.get(ovn_const.OVN_ROUTER_IS_EXT_GW)):
-            return network_lb <= router_lb
-        return network_lb == router_lb
+        gateway = strutils.bool_from_string(
+            row.external_ids.get(ovn_const.OVN_ROUTER_IS_EXT_GW))
+        if network_lb <= router_lb and (gateway or router_lb <= network_lb):
+            return True
+        # lb_create_lrp_assoc() leaves a load balancer that is passing by
+        # where it is, so with one of those the two differ for good, and the
+        # port would be a request at every start that ends up doing nothing.
+        # Told here by what the copy has: whatever it would take Neutron to
+        # tell is left to the request.
+        names = {network.name}
+        if self._may_be_on_switches(network_lb - router_lb, names, router):
+            return False
+        if gateway:
+            return True
+        names |= {
+            port.external_ids.get(ovn_const.OVN_NETWORK_NAME_EXT_ID_KEY)
+            for port in router.ports
+            if not (port.gateway_chassis or port.ha_chassis_group or
+                    strutils.bool_from_string(port.external_ids.get(
+                        ovn_const.OVN_ROUTER_IS_EXT_GW)))} - {None}
+        return not self._may_be_on_switches(router_lb - network_lb, names,
+                                            router)
+
+    def _may_be_on_switches(self, lb_uuids, ls_names, router):
+        """Whether _lbs_on_switches() could find any of the load balancers.
+
+        Without asking Neutron: True as well when only Neutron can tell.
+        """
+        if not lb_uuids:
+            return False
+        rows = self.ovn_nbdb_api.tables['Load_Balancer'].rows
+        cidrs = [netaddr.IPNetwork(net)
+                 for port in router.ports
+                 if port.external_ids.get(
+                     ovn_const.OVN_NETWORK_NAME_EXT_ID_KEY) in ls_names
+                 for net in port.networks]
+        for uuid in lb_uuids:
+            lb = rows.get(uuid)
+            if lb is None:
+                return True
+            try:
+                ls_refs = jsonutils.loads(lb.external_ids.get(
+                    ovn_const.LB_EXT_IDS_LS_REFS_KEY) or '{}')
+            except ValueError:
+                ls_refs = {}
+            if ls_names & set(ls_refs):
+                return True
+            for port in self._vip_port_ids(lb):
+                switch = self._vip_port_switch_known(port)
+                if not switch or switch in ls_names:
+                    return True
+            for key, value in lb.external_ids.items():
+                if not key.startswith(ovn_const.LB_EXT_IDS_POOL_PREFIX):
+                    continue
+                for ip, _port, _subnet, _id in self._extract_member_info(
+                        value):
+                    try:
+                        address = netaddr.IPAddress(ip)
+                    except netaddr.AddrFormatError:
+                        continue
+                    if any(address in cidr for cidr in cidrs):
+                        return True
+        return False
 
     def lb_create_lrp_assoc(self, info):
         router_lb = set(info['router'].load_balancer)

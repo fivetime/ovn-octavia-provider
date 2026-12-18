@@ -10478,10 +10478,43 @@ class TestSettled(ovn_base.TestOvnOctaviaBase):
         ovn_conf.register_opts()
         self.helper = ovn_helper.OvnProviderHelper()
         self.addCleanup(self.helper.shutdown)
-        self.router, self.network = _Row(), _Row()
+        self.router = _Row(ports=[self._lrp('neutron-net', '10.0.0.1/24')])
+        self.network = _Row(name='neutron-net')
         self.info = mock.patch.object(
             self.helper, '_get_nw_router_info_on_interface_event',
             return_value=(self.router, self.network)).start()
+        self.lbs = {}
+        self.helper.ovn_nbdb_api.tables = {
+            'Load_Balancer': _Row(rows=self.lbs)}
+        self.vip_ports = {}
+        self.helper.ovn_nbdb_api.lookup.side_effect = self._lookup
+
+    @staticmethod
+    def _lrp(ls_name, network, **gateway):
+        port = _Row(networks=[network], gateway_chassis=[],
+                    ha_chassis_group=[], external_ids={
+                        ovn_const.OVN_NETWORK_NAME_EXT_ID_KEY: ls_name})
+        port.__dict__.update(gateway)
+        return port
+
+    def _lookup(self, table, name):
+        if table == 'Logical_Switch_Port' and name in self.vip_ports:
+            return _Row(external_ids={
+                ovn_const.OVN_NETWORK_NAME_EXT_ID_KEY: self.vip_ports[name]})
+        raise idlutils.RowNotFound(table=table, col='name', match=name)
+
+    def _lb(self, uuid, ls_refs=(), vip_on='neutron-elsewhere',
+            member=None):
+        """A load balancer of the copy, by default one that is elsewhere."""
+        external_ids = {
+            ovn_const.LB_EXT_IDS_LS_REFS_KEY: jsonutils.dumps(
+                {name: 1 for name in ls_refs}),
+            ovn_const.LB_EXT_IDS_VIP_PORT_ID_KEY: f'vip-{uuid}'}
+        if vip_on:
+            self.vip_ports[f'vip-{uuid}'] = vip_on
+        if member:
+            external_ids['pool_p1'] = f'member_m1_{member}:80_subnet-1'
+        self.lbs[uuid] = _Row(name=uuid, external_ids=external_ids)
 
     def settled(self, router, network, gateway=False):
         for row, lbs in ((self.router, router), (self.network, network)):
@@ -10503,6 +10536,64 @@ class TestSettled(ovn_base.TestOvnOctaviaBase):
 
     def test_port_not_of_neutron(self):
         self.info.side_effect = idlutils.RowNotFound
+        self.assertTrue(self.settled(['a'], []))
+
+    def test_passing_by_network(self):
+        # On the switch because another router put it there: it stays.
+        self._lb('a', ls_refs=['neutron-elsewhere'])
+        self.assertTrue(self.settled([], ['a']))
+        self.assertTrue(self.settled([], ['a'], gateway=True))
+
+    def test_passing_by_router(self):
+        # On the router because of a network of another router.
+        self._lb('a', ls_refs=['neutron-elsewhere'])
+        self.assertTrue(self.settled(['a'], []))
+
+    def test_references_the_network(self):
+        self._lb('a', ls_refs=['neutron-net'])
+        self.assertFalse(self.settled([], ['a']))
+        self.assertFalse(self.settled(['a'], []))
+
+    def test_vip_on_the_network(self):
+        # A VIP on a provider network leaves no reference to its switch.
+        self._lb('a', vip_on='neutron-net')
+        self.assertFalse(self.settled([], ['a']))
+        self.assertFalse(self.settled(['a'], []))
+
+    def test_vip_switch_not_known(self):
+        # Only Neutron can tell, which is for the request to ask.
+        self._lb('a', vip_on=None)
+        self.assertFalse(self.settled([], ['a']))
+        self.helper._vip_port_switches['vip-a'] = 'neutron-elsewhere'
+        self.assertTrue(self.settled([], ['a']))
+
+    def test_member_on_the_interface_of_the_network(self):
+        # Whether its subnet is on this network is for Neutron to tell.
+        self._lb('a', member='10.0.0.20')
+        self.assertFalse(self.settled([], ['a']))
+        self._lb('b', member='10.0.9.20')
+        self.assertTrue(self.settled([], ['b']))
+
+    def test_other_network_of_the_router(self):
+        self.router.ports.append(self._lrp('neutron-other', '10.0.1.1/24'))
+        self._lb('a', ls_refs=['neutron-other'])
+        # It goes from the router to the network of the port.
+        self.assertFalse(self.settled(['a'], []))
+        # It does not come from the network: it is not there because of it.
+        self.assertTrue(self.settled([], ['a']))
+
+    def test_gateway_network_of_the_router(self):
+        # What is on the external network does not go to the others.
+        for signal in ({'gateway_chassis': ['gw']},
+                       {'ha_chassis_group': ['hcg']}):
+            self.router.ports = [
+                self._lrp('neutron-net', '10.0.0.1/24'),
+                self._lrp('neutron-ext', '192.0.2.1/24', **signal)]
+            self._lb('a', ls_refs=['neutron-ext'])
+            self.assertTrue(self.settled(['a'], []))
+        port = self._lrp('neutron-ext', '192.0.2.1/24')
+        port.external_ids[ovn_const.OVN_ROUTER_IS_EXT_GW] = 'True'
+        self.router.ports = [self._lrp('neutron-net', '10.0.0.1/24'), port]
         self.assertTrue(self.settled(['a'], []))
 
     def test_load_balancer(self):
