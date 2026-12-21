@@ -565,13 +565,14 @@ class OvnNbIdlForLb(ovsdb_monitor.OvnIdl):
         [ovn_const.OVN_DEVICE_OWNER_EXT_ID_KEY, ovn_const.OVN_LB_VIP_PORT]]]]]
 
     def __init__(self, event_lock=None, notifier=True):
-        self.conn_string = config.get_ovn_nb_connection()
+        relay = config.get_ovn_nb_relay_connection()
+        self.conn_string = relay or config.get_ovn_nb_connection()
         ovsdb_monitor.check_and_set_ssl_files(self.SCHEMA)
         helper = self._get_ovsdb_helper(self.conn_string)
         _register(helper, self.TABLES)
         super().__init__(
             driver=None, remote=self.conn_string, schema=helper,
-            notifier=notifier, event_lock=event_lock)
+            notifier=notifier, event_lock=event_lock, leader_only=not relay)
         for index in (IpPortMappingIndex, PoolKeyIndex, LbHealthMonitorIndex,
                       HealthCheckMonitorIndex, RouterPortNetworkIndex):
             index.install(self)
@@ -612,7 +613,8 @@ class OvnNbIdlForEventLock(ovsdb_monitor.OvnIdl):
     """Holds the event lock on a connection of its own, with no data.
 
     python-ovs refuses to commit on a connection that waits for a lock, and
-    the agent without it still writes.
+    the agent without it still writes. It is always to the leader of the
+    cluster and never to a relay: each server has its own locks.
     """
     SCHEMA = OvnNbIdlForLb.SCHEMA
 
@@ -646,17 +648,21 @@ class OvnSbIdlForLb(ovsdb_monitor.OvnIdl):
                             'src_ip', 'status', 'chassis_name', 'remote'),
     }
 
-    def __init__(self, event_lock_name=None):
-        self.conn_string = config.get_ovn_sb_connection()
+    def __init__(self, event_lock_name=None, event_lock=None):
+        relay = config.get_ovn_sb_relay_connection()
+        self.conn_string = relay or config.get_ovn_sb_connection()
         ovsdb_monitor.check_and_set_ssl_files(self.SCHEMA)
         helper = self._get_ovsdb_helper(self.conn_string)
         _register(helper, self.TABLES)
+        # Through relays the lock of this connection would be one for each
+        # relay, so the events go by the lock that event_lock holds.
         super().__init__(
-            driver=None, remote=self.conn_string, schema=helper)
+            driver=None, remote=self.conn_string, schema=helper,
+            event_lock=event_lock if relay else None, leader_only=not relay)
         ServiceMonitorPortIndex.install(self)
         ServiceMonitorChassisIndex.install(self)
         self.event_lock_name = event_lock_name
-        if self.event_lock_name:
+        if self.event_lock_name and not relay:
             self.set_lock(self.event_lock_name)
         atexit.register(self.stop)
 

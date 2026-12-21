@@ -55,6 +55,25 @@ class TestOvnNbIdlForLb(base.BaseTestCase):
         self.idl._get_ovsdb_helper('foo')
         self.mock_gsh.assert_called_once_with('foo', 'OVN_Northbound')
 
+    def test_to_the_leader_of_the_cluster(self):
+        self.assertEqual('tcp:127.0.0.1:6641', self.idl.conn_string)
+        self.assertTrue(self.idl.leader_only)
+
+    def test_through_relays_and_the_lock_still_on_the_cluster(self):
+        ovn_config.cfg.CONF.set_override(
+            'ovn_nb_relay_connection', ['tcp:r1:6641', 'tcp:r2:6641'],
+            group='ovn')
+        self.addCleanup(ovn_config.cfg.CONF.clear_override,
+                        'ovn_nb_relay_connection', group='ovn')
+        idl = impl_idl_ovn.OvnNbIdlForLb()
+        self.assertEqual('tcp:r1:6641,tcp:r2:6641', idl.conn_string)
+        self.assertFalse(idl.leader_only)
+        self.assertIsNone(idl.lock_name)
+        lock = impl_idl_ovn.OvnNbIdlForEventLock('foo')
+        self.assertEqual('tcp:127.0.0.1:6641', lock.conn_string)
+        self.assertTrue(lock.leader_only)
+        self.assertEqual('foo', lock.lock_name)
+
     def test_setlock(self):
         with mock.patch.object(impl_idl_ovn.OvnNbIdlForEventLock,
                                'set_lock') as set_lock:
@@ -655,6 +674,38 @@ class TestOvnSbIdlForLb(base.BaseTestCase):
                                'set_lock') as set_lock:
             self.idl = impl_idl_ovn.OvnSbIdlForLb(event_lock_name='foo')
         set_lock.assert_called_once_with('foo')
+
+    def test_to_the_leader_with_its_own_lock(self):
+        event_lock = mock.Mock(has_lock=False)
+        idl = impl_idl_ovn.OvnSbIdlForLb(event_lock_name='foo',
+                                         event_lock=event_lock)
+        self.assertEqual('tcp:127.0.0.1:6642', idl.conn_string)
+        self.assertTrue(idl.leader_only)
+        self.assertEqual('foo', idl.lock_name)
+        self.assertIsNone(idl._event_lock)
+
+    def test_through_relays_with_the_lock_of_the_northbound(self):
+        ovn_config.cfg.CONF.set_override(
+            'ovn_sb_relay_connection', ['tcp:r1:6642', 'tcp:r2:6642'],
+            group='ovn')
+        self.addCleanup(ovn_config.cfg.CONF.clear_override,
+                        'ovn_sb_relay_connection', group='ovn')
+        event_lock = mock.Mock(has_lock=True, is_lock_contended=False)
+        idl = impl_idl_ovn.OvnSbIdlForLb(event_lock_name='foo',
+                                         event_lock=event_lock)
+        self.assertEqual('tcp:r1:6642,tcp:r2:6642', idl.conn_string)
+        self.mock_gsh.assert_called_with('tcp:r1:6642,tcp:r2:6642',
+                                         'OVN_Southbound')
+        self.assertFalse(idl.leader_only)
+        # No lock on a relay, where it would be one for each of them.
+        self.assertIsNone(idl.lock_name)
+        self.assertTrue(idl.holds_event_lock)
+        event_lock.has_lock = False
+        self.assertFalse(idl.holds_event_lock)
+        event_lock.is_lock_contended = True
+        with mock.patch.object(idl.notify_handler, 'notify') as notify:
+            idl._dispatch('update', mock.Mock(), None)
+        notify.assert_not_called()
 
 
 class TestLbUpdateMemberStatusCommand(base.BaseTestCase):

@@ -30,6 +30,17 @@ ovn_opts = [
                        'ovn_nb_private_key, ovn_nb_certificate and '
                        'ovn_nb_ca_cert are mandatory.\n'
                        'Use unix:FILE for unix domain socket connection.')),
+    cfg.ListOpt('ovn_nb_relay_connection',
+                default=[],
+                item_type=types.String(regex=r'^(tcp|ssl|unix):.+'),
+                help=_('The connection string for OVSDB relays of the '
+                       'OVN_Northbound, in the form of ovn_nb_connection '
+                       'and with the same SSL files. When set, the provider '
+                       'reads the database and writes to it through them, '
+                       'which keeps the first download of the database off '
+                       'the servers of the cluster. Locks are still taken '
+                       'on ovn_nb_connection: a lock is known to the one '
+                       'server it was asked of.')),
     cfg.StrOpt('ovn_nb_private_key',
                default='',
                help=_('The PEM file with private key for SSL connection to '
@@ -51,6 +62,15 @@ ovn_opts = [
                        'ovn_sb_private_key, ovn_sb_certificate and '
                        'ovn_sb_ca_cert are mandatory.\n'
                        'Use unix:FILE for unix domain socket connection.')),
+    cfg.ListOpt('ovn_sb_relay_connection',
+                default=[],
+                item_type=types.String(regex=r'^(tcp|ssl|unix):.+'),
+                help=_('The connection string for OVSDB relays of the '
+                       'OVN_Southbound, in the form of ovn_sb_connection '
+                       'and with the same SSL files. When set, the provider '
+                       'reads the database through them and takes no lock '
+                       'there: a lock is known to the one server it was '
+                       'asked of.')),
     cfg.StrOpt('ovn_sb_private_key',
                default='',
                help=_('The PEM file with private key for SSL connection to '
@@ -239,6 +259,10 @@ def get_ovn_nb_connection():
     return ','.join(cfg.CONF.ovn.ovn_nb_connection)
 
 
+def get_ovn_nb_relay_connection():
+    return ','.join(cfg.CONF.ovn.ovn_nb_relay_connection)
+
+
 def get_ovn_nb_private_key():
     return cfg.CONF.ovn.ovn_nb_private_key
 
@@ -253,6 +277,10 @@ def get_ovn_nb_ca_cert():
 
 def get_ovn_sb_connection():
     return ','.join(cfg.CONF.ovn.ovn_sb_connection)
+
+
+def get_ovn_sb_relay_connection():
+    return ','.join(cfg.CONF.ovn.ovn_sb_relay_connection)
 
 
 def get_ovn_sb_private_key():

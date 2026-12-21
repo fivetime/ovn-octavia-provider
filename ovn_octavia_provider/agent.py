@@ -60,7 +60,8 @@ def OvnProviderAgent(exit_event):
     nb_handler = helper.nb_idl.notify_handler
 
     sb_events = [ovn_event.ServiceMonitorUpdateEvent(helper)]
-    sb_idl = impl_idl_ovn.OvnSbIdlForLb(event_lock_name=OVN_EVENT_LOCK_NAME)
+    sb_idl = impl_idl_ovn.OvnSbIdlForLb(event_lock_name=OVN_EVENT_LOCK_NAME,
+                                        event_lock=event_lock)
     sb_idl.notify_handler.watch_events(sb_events)
     sb_idl.notify_handler.hold()
 
@@ -92,7 +93,8 @@ def OvnProviderAgent(exit_event):
         maintenance.DeadChassisPeriodics(
             helper, sb_idl, sb_api))
     maintenance_thread.add_periodics(
-        lost_requests.LostRequests(helper, lambda: sb_idl.has_lock))
+        lost_requests.LostRequests(helper,
+                                   lambda: sb_idl.holds_event_lock))
     maintenance_thread.start()
 
     # Only now that OVN is loaded: until then another agent takes them, or

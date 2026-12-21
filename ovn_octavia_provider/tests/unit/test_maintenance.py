@@ -400,7 +400,7 @@ class TestDeadChassisPeriodics(ovn_base.TestOvnOctaviaBase):
         ovn_conf.register_opts()
         super().setUp()
         self.helper = mock.Mock()
-        self.sb_idl = mock.Mock(has_lock=True)
+        self.sb_idl = mock.Mock(holds_event_lock=True)
         self.sb_api = mock.Mock()
         self.neutron = mock.patch(
             'ovn_octavia_provider.common.clients.get_neutron_client').start()
@@ -425,7 +425,7 @@ class TestDeadChassisPeriodics(ovn_base.TestOvnOctaviaBase):
             self.sb_api, {'ch-2', 'ch-3'}, 3)
 
     def test_only_the_lock_holder_acts(self):
-        self.sb_idl.has_lock = False
+        self.sb_idl.holds_event_lock = False
         self.maint.offline_dead_chassis_monitors()
         self.neutron.assert_not_called()
         self.helper.offline_dead_chassis_monitors.assert_not_called()
