@@ -82,7 +82,9 @@ class _VipReach:
 
 class OvnProviderHelper():
 
-    def __init__(self, notifier=True, event_lock=None, start=True):
+    def __init__(self, notifier=True, event_lock=None, start=True,
+                 connect=True):
+        """:param connect: False for what only asks Octavia and Neutron."""
         self._workers = workers.OrderedWorkers(
             self._handle_request, ovn_conf.get_request_workers())
         # The load balancers of the pools about to be created.
@@ -100,9 +102,11 @@ class OvnProviderHelper():
         ovsdb_monitor.check_and_set_ssl_files('OVN_Northbound')
         self._init_lb_actions()
 
+        self.nb_idl = self.ovn_nbdb_api = None
+        if not connect:
+            return
         self.nb_idl = impl_idl_ovn.OvnNbIdlForLb(event_lock=event_lock,
                                                  notifier=notifier)
-        self.ovn_nbdb_api = None
         if start:
             self.start()
 
@@ -926,6 +930,65 @@ class OvnProviderHelper():
         wait=tenacity.wait_exponential(max=75),
         stop=tenacity.stop_after_attempt(15),
         reraise=True)
+    def member_batch_requests(self, pool_id, members):
+        """The requests that leave a pool with these members and no other.
+
+        :param members: what a request to create each of them holds.
+        """
+        pool_key, ovn_lb = self._find_ovn_lb_by_pool_id(pool_id)
+        pool = ovn_lb.external_ids[pool_key]
+        to_delete = pool.split(',') if pool else []
+        existing = set(to_delete)
+        create, update, delete, dvr_delete = [], [], [], []
+        for info in members:
+            member = self._get_member_info(info)
+            if member in existing:
+                update.append(info)
+                # Only those to delete are left.
+                if member in to_delete:
+                    to_delete.remove(member)
+            else:
+                create.append(info)
+        for member in to_delete:
+            with_subnet = len(member.split('_')) == 4
+            member_ip, member_port, subnet_id, member_id = (
+                self._extract_member_info(member)[0])
+            info = {constants.ID: member_id,
+                    constants.ADDRESS: member_ip,
+                    constants.PROTOCOL_PORT: member_port,
+                    constants.POOL_ID: pool_id}
+            # If the VIP has a FIP and the member had one, its traffic can
+            # be decentralized again.
+            dvr = {constants.ID: member_id,
+                   constants.ADDRESS: member_ip,
+                   constants.POOL_ID: pool_id,
+                   'action': ovn_const.REQ_INFO_MEMBER_DELETED}
+            if with_subnet:
+                info[constants.SUBNET_ID] = subnet_id
+                dvr[constants.SUBNET_ID] = subnet_id
+            delete.append(info)
+            dvr_delete.append(dvr)
+        return [{'type': req_type, 'info': infos} for req_type, infos in (
+            (ovn_const.REQ_TYPE_MEMBER_CREATE, create),
+            (ovn_const.REQ_TYPE_MEMBER_UPDATE, update),
+            (ovn_const.REQ_TYPE_MEMBER_DELETE, delete),
+            (ovn_const.REQ_TYPE_HANDLE_MEMBER_DVR, dvr_delete)) if infos]
+
+    def fail_pool(self, pool_id):
+        """Give back to Octavia a pool that could not be worked on."""
+        status = {constants.POOLS: [
+            {constants.ID: pool_id,
+             constants.PROVISIONING_STATUS: constants.ERROR}]}
+        try:
+            pool = self._octavia_driver_lib.get_pool(pool_id)
+            if pool:
+                status[constants.LOADBALANCERS] = [
+                    {constants.ID: pool.loadbalancer_id,
+                     constants.PROVISIONING_STATUS: constants.ACTIVE}]
+            self._update_status_to_octavia(status)
+        except Exception:
+            LOG.exception('Could not set pool %s in error', pool_id)
+
     def _update_status_to_octavia(self, status):
         status = OvnProviderHelper._delete_disabled_from_status(status)
         LOG.debug('Updating status to octavia: %s', status)

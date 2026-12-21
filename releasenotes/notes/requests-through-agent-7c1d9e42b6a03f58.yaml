@@ -1,0 +1,9 @@
+---
+features:
+  - |
+    With ``[ovn] requests_through_agent`` set, the API keeps no copy of the
+    OVN Northbound: what each call of the driver asks for goes as one
+    message, over the message bus Octavia is configured with, to the driver
+    agents, and one of them does it. Every driver agent has to run a version
+    that takes those messages before the option is set. It is off by
+    default.

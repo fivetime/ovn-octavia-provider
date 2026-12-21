@@ -107,6 +107,13 @@ ovn_opts = [
                       'request that has to wait, for Neutron or for its '
                       'status to be accepted, holds up every other load '
                       'balancer of the process.')),
+    cfg.BoolOpt('requests_through_agent',
+                default=False,
+                help=_('Have the API send what it is asked to the driver '
+                       'agents over the message bus, and keep no copy of '
+                       'the OVN Northbound itself. Every driver agent has '
+                       'to run a version that takes those messages before '
+                       'this is set.')),
 ]
 
 neutron_opts = [
@@ -266,6 +273,10 @@ def get_ovn_ovsdb_probe_interval():
 
 def get_request_workers():
     return cfg.CONF.ovn.request_workers
+
+
+def get_requests_through_agent():
+    return cfg.CONF.ovn.requests_through_agent
 
 
 def get_dead_chassis_check_interval():

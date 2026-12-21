@@ -94,6 +94,8 @@ REQ_TYPE_HM_CREATE = 'hm_create'
 REQ_TYPE_HM_UPDATE = 'hm_update'
 REQ_TYPE_HM_DELETE = 'hm_delete'
 REQ_TYPE_HM_UPDATE_EVENT = 'hm_update_event'
+# Only in a message of the API: an agent makes the requests it stands for.
+REQ_TYPE_MEMBER_BATCH_UPDATE = 'member_batch_update'
 
 
 # Request information constants
