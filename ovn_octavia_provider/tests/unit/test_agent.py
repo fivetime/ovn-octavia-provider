@@ -45,7 +45,8 @@ class TestOvnProviderAgent(ovn_base.TestOvnOctaviaBase):
         with mock.patch.object(lost_requests, 'LostRequests') as lost:
             ovn_agent.OvnProviderAgent(mock.MagicMock())
         helper, has_lock = lost.call_args.args
-        self.assertIs(self.mock_ovn_sb_idl.return_value.has_lock, has_lock())
+        self.assertIs(self.mock_ovn_sb_idl.return_value.holds_event_lock,
+                      has_lock())
 
     def test_runs_without_the_message_bus(self):
         self.server.side_effect = Exception('no transport')

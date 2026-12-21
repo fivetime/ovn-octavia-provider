@@ -110,8 +110,10 @@ class BaseOvnIdl(connection.OvsdbIdl):
 class OvnIdl(BaseOvnIdl):
 
     def __init__(self, driver, remote, schema, notifier=True,
-                 event_lock=None):
-        super().__init__(remote, schema)
+                 event_lock=None, leader_only=True):
+        # Not only the leader for a relay: it is no member of the cluster,
+        # and python-ovs never finds it fit otherwise.
+        super().__init__(remote, schema, leader_only=leader_only)
         self.driver = driver
         if notifier:
             self.notify_handler = OvnDbNotifyHandler(driver)
@@ -208,6 +210,11 @@ class OvnIdl(BaseOvnIdl):
                 event = ovs_idl.ROW_UPDATE
                 updates = ovs_idl.Row(self, row._table, row.uuid, changed)
         self._dispatch(event, row, updates)
+
+    @property
+    def holds_event_lock(self):
+        """Whether this agent is the one that handles the events."""
+        return (self._event_lock or self).has_lock
 
     def _dispatch(self, event, row, updates):
         # Do not handle the notification if the event lock is requested,

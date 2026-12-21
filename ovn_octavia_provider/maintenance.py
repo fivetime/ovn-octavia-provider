@@ -324,7 +324,7 @@ class DeadChassisPeriodics(object):
 
     def _offline_dead_chassis_monitors(self):
         # Only the agent holding the event lock acts, as for the events.
-        if not self._sb_idl.has_lock:
+        if not self._sb_idl.holds_event_lock:
             return
         try:
             agents = list(clients.get_neutron_client().agents(

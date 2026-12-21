@@ -1,0 +1,10 @@
+---
+features:
+  - |
+    The provider can read the OVN databases, and write to them, through OVSDB
+    relays: ``[ovn] ovn_nb_relay_connection`` and ``ovn_sb_relay_connection``,
+    in the form of ``ovn_nb_connection``. The first download of a database by
+    an agent then keeps a relay busy and not the leader of the cluster. The
+    event lock is still taken on ``ovn_nb_connection``, and with relays of
+    the Southbound the agent that holds it also handles the events of the
+    Southbound. With neither option set nothing changes.
