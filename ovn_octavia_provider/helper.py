@@ -869,6 +869,15 @@ class OvnProviderHelper():
                 # From here on the pool is found in OVN.
                 self._new_pools.pop(request['info'][constants.ID], None)
 
+    def handle_requests(self, request_type, handler):
+        self._lb_request_func_maps[request_type] = handler
+
+    def has_requests_of(self, lb_id):
+        """Whether a request about the load balancer is yet to finish."""
+        if len(self._workers.threads) == 1:
+            return self._workers.has('all')
+        return self._workers.has(lb_id)
+
     def add_request(self, req):
         if len(self._workers.threads) == 1:
             # A single key is a single queue.
@@ -895,7 +904,8 @@ class OvnProviderHelper():
         """
         if req_type in (ovn_const.REQ_TYPE_LB_CREATE,
                         ovn_const.REQ_TYPE_LB_UPDATE,
-                        ovn_const.REQ_TYPE_LB_DELETE):
+                        ovn_const.REQ_TYPE_LB_DELETE,
+                        ovn_const.REQ_TYPE_LB_REDO):
             return info[constants.ID]
         if req_type == ovn_const.REQ_TYPE_HANDLE_VIP_FIP:
             return info['ovn_lb'].name
@@ -924,12 +934,6 @@ class OvnProviderHelper():
             return None
         return ovn_lb.name if ovn_lb else None
 
-    @tenacity.retry(
-        retry=tenacity.retry_if_exception_type(
-            driver_exceptions.UpdateStatusError),
-        wait=tenacity.wait_exponential(max=75),
-        stop=tenacity.stop_after_attempt(15),
-        reraise=True)
     def member_batch_requests(self, pool_id, members):
         """The requests that leave a pool with these members and no other.
 
@@ -989,6 +993,12 @@ class OvnProviderHelper():
         except Exception:
             LOG.exception('Could not set pool %s in error', pool_id)
 
+    @tenacity.retry(
+        retry=tenacity.retry_if_exception_type(
+            driver_exceptions.UpdateStatusError),
+        wait=tenacity.wait_exponential(max=75),
+        stop=tenacity.stop_after_attempt(15),
+        reraise=True)
     def _update_status_to_octavia(self, status):
         status = OvnProviderHelper._delete_disabled_from_status(status)
         LOG.debug('Updating status to octavia: %s', status)

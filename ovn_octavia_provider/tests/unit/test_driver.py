@@ -2525,6 +2525,15 @@ class TestThroughAgent(ovn_base.TestOvnOctaviaBase):
         self.lib.get_pool.assert_called_with(self.pool_id)
         self.assertEqual(1, self.send.call_count)
 
+    def test_with_the_helper_of_an_agent_it_is_done_there(self):
+        helper = mock.Mock()
+        driver = ovn_driver.OvnProviderDriver(helper=helper)
+        driver.listener_delete(self.listener)
+        self.assertEqual(1, helper.add_request.call_count)
+        self.send.assert_not_called()
+        driver.__del__()
+        helper.shutdown.assert_not_called()
+
     def test_the_agent_tells_what_a_batch_changes(self):
         self.driver.member_batch_update(self.pool_id, [self.member])
         self.assertEqual(

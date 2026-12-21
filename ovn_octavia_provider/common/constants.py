@@ -76,6 +76,7 @@ SERVICE_AUTH = 'service_auth'
 # Request type constants
 REQ_TYPE_LB_CREATE = 'lb_create'
 REQ_TYPE_LB_DELETE = 'lb_delete'
+REQ_TYPE_LB_REDO = 'lb_redo'
 REQ_TYPE_LB_UPDATE = 'lb_update'
 REQ_TYPE_LISTENER_CREATE = 'listener_create'
 REQ_TYPE_LISTENER_DELETE = 'listener_delete'
@@ -148,3 +149,6 @@ OVN_CONTROLLER_BINARY = 'ovn-controller'
 AFFINITY_TIMEOUT = "affinity_timeout"
 # This driver only supports SOURCE_IP sesssion persistency option
 OVN_NATIVE_SESSION_PERSISTENCE = [constants.SESSION_PERSISTENCE_SOURCE_IP]
+
+# What Octavia knows this provider as.
+PROVIDER_NAME = 'ovn'

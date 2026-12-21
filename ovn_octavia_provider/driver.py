@@ -70,7 +70,8 @@ def _one_message(call):
 
 class OvnProviderDriver(driver_base.ProviderDriver):
 
-    def __init__(self):
+    def __init__(self, helper=None):
+        """:param helper: the one of an agent, for what it does itself."""
         super().__init__()
 
         # NOTE (froyo): Move inside init method in order to
@@ -82,14 +83,17 @@ class OvnProviderDriver(driver_base.ProviderDriver):
         ovn_conf.register_opts()
         # Through an agent, this process asks Octavia and Neutron what it
         # has to check and keeps no copy of OVN.
-        self._through_agent = ovn_conf.get_requests_through_agent()
-        self._ovn_helper = ovn_helper.OvnProviderHelper(
+        self._through_agent = (helper is None and
+                               ovn_conf.get_requests_through_agent())
+        self._own_helper = helper is None
+        self._ovn_helper = helper or ovn_helper.OvnProviderHelper(
             notifier=False, connect=not self._through_agent)
         # The requests of the call in progress, sent as one message.
         self._requests = None
 
     def __del__(self):
-        self._ovn_helper.shutdown()
+        if self._own_helper:
+            self._ovn_helper.shutdown()
 
     def _add_request(self, request):
         if self._requests is None:
@@ -932,6 +936,45 @@ class OvnProviderDriver(driver_base.ProviderDriver):
                     "Neutron. Please run command `neutron-ovn-db-sync-util` "
                     "first to sync OVN DB with Neutron DB.")
 
+    def provider_loadbalancer(self, lb_id):
+        """The load balancer and all it has, as Octavia has them."""
+        provider_lb = (
+            self._ovn_helper._octavia_driver_lib.get_loadbalancer(lb_id)
+        )
+
+        listeners = provider_lb.listeners or []
+        provider_lb.listeners = [
+            o_datamodels.Listener.from_dict(listener)
+            for listener in listeners
+        ] if listeners else o_datamodels.Unset
+
+        pools = provider_lb.pools or []
+        provider_pools = []
+        for pool in pools:
+            provider_pool = o_datamodels.Pool.from_dict(pool)
+            # format member provider
+            members = provider_pool.members
+            if not isinstance(members, o_datamodels.UnsetType) and members:
+                provider_pool.members = [
+                    o_datamodels.Member.from_dict(m)
+                    for m in members]
+            else:
+                provider_pool.members = o_datamodels.Unset
+
+            # format healthmonitor provider
+            if not isinstance(
+                    provider_pool.healthmonitor, o_datamodels.UnsetType
+            ) and provider_pool.healthmonitor is not None:
+                provider_pool.healthmonitor = \
+                    o_datamodels.HealthMonitor.from_dict(
+                        provider_pool.healthmonitor)
+            provider_pools.append(provider_pool)
+
+        provider_lb.pools = (
+            provider_pools if provider_pools else o_datamodels.Unset
+        )
+        return provider_lb
+
     def do_sync(self, **lb_filters):
         LOG.info(f"Starting sync OVN DB with Loadbalancer filter {lb_filters}")
         octavia_client = clients.get_octavia_client()
@@ -939,40 +982,6 @@ class OvnProviderDriver(driver_base.ProviderDriver):
         lbs = self._ovn_helper.get_octavia_lbs(octavia_client, **lb_filters)
         for lb in lbs:
             LOG.info(f"Starting sync OVN DB with Loadbalancer {lb.name}")
-            provider_lb = (
-                self._ovn_helper._octavia_driver_lib.get_loadbalancer(lb.id)
-            )
-
-            listeners = provider_lb.listeners or []
-            provider_lb.listeners = [
-                o_datamodels.Listener.from_dict(listener)
-                for listener in listeners
-            ] if listeners else o_datamodels.Unset
-
-            pools = provider_lb.pools or []
-            provider_pools = []
-            for pool in pools:
-                provider_pool = o_datamodels.Pool.from_dict(pool)
-                # format member provider
-                members = provider_pool.members
-                if not isinstance(members, o_datamodels.UnsetType) and members:
-                    provider_pool.members = [
-                        o_datamodels.Member.from_dict(m)
-                        for m in members]
-                else:
-                    provider_pool.members = o_datamodels.Unset
-
-                # format healthmonitor provider
-                if not isinstance(
-                        provider_pool.healthmonitor, o_datamodels.UnsetType
-                ) and provider_pool.healthmonitor is not None:
-                    provider_pool.healthmonitor = \
-                        o_datamodels.HealthMonitor.from_dict(
-                            provider_pool.healthmonitor)
-                provider_pools.append(provider_pool)
-
-            provider_lb.pools = (
-                provider_pools if provider_pools else o_datamodels.Unset
-            )
+            provider_lb = self.provider_loadbalancer(lb.id)
             self._ensure_loadbalancer(provider_lb)
             self._fip_sync(provider_lb)

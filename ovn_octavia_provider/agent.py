@@ -20,6 +20,7 @@ from oslo_log import log as logging
 from ovn_octavia_provider.common import config as ovn_conf
 from ovn_octavia_provider import event as ovn_event
 from ovn_octavia_provider import helper as ovn_helper
+from ovn_octavia_provider import lost_requests
 from ovn_octavia_provider import maintenance
 from ovn_octavia_provider.ovsdb import impl_idl_ovn
 from ovn_octavia_provider import rpc
@@ -91,6 +92,8 @@ def OvnProviderAgent(exit_event):
     maintenance_thread.add_periodics(
         maintenance.DeadChassisPeriodics(
             helper, sb_idl, sb_api))
+    maintenance_thread.add_periodics(
+        lost_requests.LostRequests(helper, lambda: sb_idl.has_lock))
     maintenance_thread.start()
 
     # Only now that OVN is loaded: until then another agent takes them, or

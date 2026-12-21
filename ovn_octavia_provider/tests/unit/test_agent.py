@@ -14,6 +14,7 @@
 from unittest import mock
 
 from ovn_octavia_provider import agent as ovn_agent
+from ovn_octavia_provider import lost_requests
 from ovn_octavia_provider.ovsdb import impl_idl_ovn
 from ovn_octavia_provider import rpc
 from ovn_octavia_provider.tests.unit import base as ovn_base
@@ -39,6 +40,12 @@ class TestOvnProviderAgent(ovn_base.TestOvnOctaviaBase):
         order = ['release', 'server', 'wait', 'server().stop',
                  'server().wait']
         self.assertEqual(order, [name for name in names if name in order])
+
+    def test_looks_for_lost_requests_with_the_lock_of_the_events(self):
+        with mock.patch.object(lost_requests, 'LostRequests') as lost:
+            ovn_agent.OvnProviderAgent(mock.MagicMock())
+        helper, has_lock = lost.call_args.args
+        self.assertIs(self.mock_ovn_sb_idl.return_value.has_lock, has_lock())
 
     def test_runs_without_the_message_bus(self):
         self.server.side_effect = Exception('no transport')
