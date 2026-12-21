@@ -1,0 +1,9 @@
+---
+other:
+  - |
+    The provider asks python-ovs to keep the rows of its copies of the OVN
+    databases as they come and to convert a column when it is first read
+    (``lazy_rows``). A python-ovs that does not know of it works as before.
+    Once the copies have loaded, what they hold is set aside from the garbage
+    collector, whose full passes stopped every thread of the agent for
+    seconds in a large cloud.

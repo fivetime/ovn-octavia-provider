@@ -36,12 +36,17 @@ class _NoGarbageCollection:
 
     It goes through all the rows again and again while they come, and finds
     nothing. It is one for the process, where each connection has a thread.
+
+    What is there once the last one has loaded is then set aside, where the
+    collector does not look: each of its full passes would otherwise go
+    through the whole copy, with every thread of the process waiting.
     """
 
     def __init__(self):
         self._lock = threading.Lock()
         self._users = 0
         self._was_enabled = False
+        self._set_aside = False
 
     def start(self):
         with self._lock:
@@ -53,14 +58,47 @@ class _NoGarbageCollection:
     def stop(self):
         with self._lock:
             self._users -= 1
-            if not self._users and self._was_enabled:
+            if self._users:
+                return
+            if self._set_aside:
+                # A copy that loads again leaves the rows it had: one full
+                # pass, for what of them only the collector can free.
+                gc.unfreeze()
+                gc.collect()
+            gc.freeze()
+            self._set_aside = True
+            if self._was_enabled:
                 gc.enable()
 
 
 NO_GC = _NoGarbageCollection()
 
 
+def committed(row, column):
+    """What the database holds in a column of a row.
+
+    Not what our own transaction in flight would make of it, which may never
+    be committed: None for a row that such a transaction inserts, as for a
+    column that the server does not have. The value
+    is the one the attribute of the row gives, with the UUID of a row in
+    place of a reference to it.
+    """
+    if row._data is None or column not in row._table.columns:
+        # The column is one the server does not have.
+        return None
+    if hasattr(type(row), 'committed'):
+        # The python-ovs that keeps the rows as they came (lazy_rows) reads
+        # this without making a Datum of the column.
+        return row.committed(column)
+    return row._data[column].to_python(lambda atom, base: atom)
+
+
 class BaseOvnIdl(connection.OvsdbIdl):
+    # For a python-ovs that knows of it, a column of a row becomes a Datum
+    # when it is first read and not when it comes. Most are never read, and
+    # making them all was most of what loading a large database took.
+    lazy_rows = True
+
     @classmethod
     def from_server(cls, connection_string, schema_name):
         check_and_set_ssl_files(schema_name)
@@ -164,7 +202,7 @@ class OvnIdl(BaseOvnIdl):
             if old is not None:
                 changed = {column: old._data[column]
                            for column in row._table.columns
-                           if old._data[column] != row._data[column]}
+                           if committed(old, column) != committed(row, column)}
                 if not changed:
                     return
                 event = ovs_idl.ROW_UPDATE

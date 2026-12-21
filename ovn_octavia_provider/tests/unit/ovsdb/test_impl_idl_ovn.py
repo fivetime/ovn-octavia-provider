@@ -351,9 +351,11 @@ class TestRowIndex(base.BaseTestCase):
 
         class Index(impl_idl_ovn.RowIndex):
             COLUMN = 'c'
-            values = staticmethod(lambda datum: datum)
+            values = staticmethod(lambda value: value)
         self.index = Index()
-        self.rows = [mock.Mock(uuid=uuidlib.uuid4(), _data={'c': ['x']})
+        held = mock.Mock(**{'to_python.return_value': ['x']})
+        self.rows = [mock.Mock(uuid=uuidlib.uuid4(), _data={'c': held},
+                               _table=mock.Mock(columns=['c']))
                      for _ in range(3)]
 
     def _found(self):
@@ -381,6 +383,24 @@ class TestRowIndex(base.BaseTestCase):
         self.index.add(self.rows[0])
         self.index.remove(self.rows[1])
         self.assertEqual({self.rows[0].uuid}, self._found())
+
+    def test_rows_that_have_nothing_to_be_found_by(self):
+        self.rows[0]._data = None
+        self.rows[1]._table.columns = []
+        for row in self.rows[:2]:
+            self.index.add(row)
+            self.index.remove(row)
+        self.assertEqual({}, self.index._uuids)
+
+    def test_with_a_python_ovs_that_reads_what_is_committed(self):
+        class Row:
+            uuid = uuidlib.uuid4()
+            _data = {}
+            _table = mock.Mock(columns=['c'])
+            committed = mock.Mock(return_value=['x'])
+        self.index.add(Row())
+        Row.committed.assert_called_once_with('c')
+        self.assertEqual({Row.uuid}, self._found())
 
 
 class TestServerReads(base.BaseTestCase):
