@@ -39,6 +39,28 @@ class TestOrderedWorkers(base.BaseTestCase):
             thread.join(TIMEOUT)
             self.assertFalse(thread.is_alive())
 
+    def test_has_what_waits_or_runs_and_what_may_be_held(self):
+        release, started = threading.Event(), threading.Event()
+
+        def handle(request):
+            started.set()
+            release.wait(TIMEOUT)
+
+        pool = self._workers(handle, count=2)
+        self.addCleanup(release.set)
+        self.assertFalse(pool.has('a'))
+        pool.submit('a', 'runs')
+        self.assertTrue(started.wait(TIMEOUT))
+        self.assertTrue(pool.has('a'))
+        self.assertFalse(pool.has('b'))
+        # One without a key may be about any.
+        pool.submit(None, 'alone')
+        self.assertTrue(pool.has('b'))
+        release.set()
+        self._finish(pool)
+        self.assertFalse(pool.has('a'))
+        self.assertFalse(pool.has('b'))
+
     def test_a_stuck_key_holds_up_only_itself(self):
         release, others, done = threading.Event(), threading.Event(), []
 

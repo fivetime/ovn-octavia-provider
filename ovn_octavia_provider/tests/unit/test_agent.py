@@ -14,7 +14,9 @@
 from unittest import mock
 
 from ovn_octavia_provider import agent as ovn_agent
+from ovn_octavia_provider import lost_requests
 from ovn_octavia_provider.ovsdb import impl_idl_ovn
+from ovn_octavia_provider import rpc
 from ovn_octavia_provider.tests.unit import base as ovn_base
 
 
@@ -24,6 +26,31 @@ class TestOvnProviderAgent(ovn_base.TestOvnOctaviaBase):
         super().setUp()
         self.lock = mock.patch.object(
             impl_idl_ovn, 'OvnNbIdlForEventLock').start()
+        self.server = mock.patch.object(rpc, 'start_server').start()
+
+    def test_requests_are_taken_once_ovn_is_loaded_until_the_exit(self):
+        calls = mock.Mock()
+        nb = self.mock_ovn_nb_idl.return_value
+        exit_event = mock.MagicMock()
+        calls.attach_mock(nb.notify_handler.release, 'release')
+        calls.attach_mock(self.server, 'server')
+        calls.attach_mock(exit_event.wait, 'wait')
+        ovn_agent.OvnProviderAgent(exit_event)
+        names = [call[0] for call in calls.mock_calls]
+        order = ['release', 'server', 'wait', 'server().stop',
+                 'server().wait']
+        self.assertEqual(order, [name for name in names if name in order])
+
+    def test_looks_for_lost_requests_with_the_lock_of_the_events(self):
+        with mock.patch.object(lost_requests, 'LostRequests') as lost:
+            ovn_agent.OvnProviderAgent(mock.MagicMock())
+        helper, has_lock = lost.call_args.args
+        self.assertIs(self.mock_ovn_sb_idl.return_value.has_lock, has_lock())
+
+    def test_runs_without_the_message_bus(self):
+        self.server.side_effect = Exception('no transport')
+        ovn_agent.OvnProviderAgent(mock.MagicMock())
+        self.lock.return_value.stop.assert_called_once_with()
 
     def test_exit(self):
         mock_exit_event = mock.MagicMock()

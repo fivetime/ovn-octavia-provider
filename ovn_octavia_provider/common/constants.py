@@ -76,6 +76,7 @@ SERVICE_AUTH = 'service_auth'
 # Request type constants
 REQ_TYPE_LB_CREATE = 'lb_create'
 REQ_TYPE_LB_DELETE = 'lb_delete'
+REQ_TYPE_LB_REDO = 'lb_redo'
 REQ_TYPE_LB_UPDATE = 'lb_update'
 REQ_TYPE_LISTENER_CREATE = 'listener_create'
 REQ_TYPE_LISTENER_DELETE = 'listener_delete'
@@ -94,6 +95,8 @@ REQ_TYPE_HM_CREATE = 'hm_create'
 REQ_TYPE_HM_UPDATE = 'hm_update'
 REQ_TYPE_HM_DELETE = 'hm_delete'
 REQ_TYPE_HM_UPDATE_EVENT = 'hm_update_event'
+# Only in a message of the API: an agent makes the requests it stands for.
+REQ_TYPE_MEMBER_BATCH_UPDATE = 'member_batch_update'
 
 
 # Request information constants
@@ -146,3 +149,6 @@ OVN_CONTROLLER_BINARY = 'ovn-controller'
 AFFINITY_TIMEOUT = "affinity_timeout"
 # This driver only supports SOURCE_IP sesssion persistency option
 OVN_NATIVE_SESSION_PERSISTENCE = [constants.SESSION_PERSISTENCE_SOURCE_IP]
+
+# What Octavia knows this provider as.
+PROVIDER_NAME = 'ovn'

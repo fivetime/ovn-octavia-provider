@@ -1,0 +1,16 @@
+---
+features:
+  - |
+    With ``[ovn] requests_through_agent`` set, the API keeps no copy of the
+    OVN Northbound: what each call of the driver asks for goes as one
+    message, over the message bus Octavia is configured with, to the driver
+    agents, and one of them does it. Every driver agent has to run a version
+    that takes those messages before the option is set. It is off by
+    default.
+  - |
+    A message lost on its way leaves a load balancer waiting for a change
+    nobody works on. With ``requests_through_agent``, the driver agent
+    holding the event lock looks for load balancers that have waited longer
+    than ``[ovn] lost_request_timeout`` (300 seconds by default) with no
+    request for them, makes them in OVN as Octavia has them and deletes what
+    was being deleted.

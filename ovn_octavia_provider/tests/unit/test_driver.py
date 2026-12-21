@@ -19,6 +19,7 @@ from octavia_lib.api.drivers import driver_lib as o_driver_lib
 from octavia_lib.api.drivers import exceptions
 from octavia_lib.common import constants
 from openstack import exceptions as os_exceptions
+from oslo_config import cfg
 from oslo_utils import uuidutils
 from ovsdbapp.backend.ovs_idl import idlutils
 
@@ -29,6 +30,7 @@ from ovn_octavia_provider.common import constants as ovn_const
 from ovn_octavia_provider.common import exceptions as ovn_exc
 from ovn_octavia_provider import driver as ovn_driver
 from ovn_octavia_provider import helper as ovn_helper
+from ovn_octavia_provider import rpc
 from ovn_octavia_provider.tests.unit import base as ovn_base
 from ovn_octavia_provider.tests.unit import fakes
 
@@ -2444,3 +2446,109 @@ class TestOvnProviderDriver(ovn_base.TestOvnOctaviaBase):
                 self.vip_dict,
                 [])
             self.assertIn('No more IP addresses', exc.user_fault_string)
+
+
+class TestThroughAgent(ovn_base.TestOvnOctaviaBase):
+    """The API keeps no copy of OVN and sends a message for each call."""
+
+    def setUp(self):
+        super().setUp()
+        ovn_driver.ovn_conf.register_opts()
+        cfg.CONF.set_override('requests_through_agent', True, group='ovn')
+        self.addCleanup(cfg.CONF.clear_override, 'requests_through_agent',
+                        group='ovn')
+        self.send = mock.patch.object(rpc, 'send').start()
+        self.mock_ovn_nb_idl.reset_mock()
+        self.driver = ovn_driver.OvnProviderDriver()
+        self.lib = self.driver._ovn_helper._octavia_driver_lib = mock.Mock()
+        self.lib.get_loadbalancer.return_value = mock.Mock(
+            vip_address='10.22.33.4', additional_vips=data_models.Unset,
+            vip_subnet_id=self.vip_dict['vip_subnet_id'])
+        self.member = data_models.Member(
+            address='198.52.100.4', admin_state_up=True,
+            member_id=self.member_id, pool_id=self.pool_id,
+            protocol_port=99, subnet_id=self.member_subnet_id)
+        self.pool = data_models.Pool(
+            pool_id=self.pool_id, loadbalancer_id=self.loadbalancer_id,
+            protocol='TCP', lb_algorithm=constants.LB_ALGORITHM_SOURCE_IP_PORT,
+            members=[self.member], healthmonitor=data_models.Unset)
+        self.listener = data_models.Listener(
+            listener_id=self.listener_id,
+            loadbalancer_id=self.loadbalancer_id, protocol='TCP',
+            protocol_port=80)
+
+    def _sent(self):
+        (requests,), = [call.args for call in self.send.call_args_list]
+        return requests
+
+    def test_no_connection_to_ovn(self):
+        self.mock_ovn_nb_idl.assert_not_called()
+        self.assertIsNone(self.driver._ovn_helper.ovn_nbdb_api)
+
+    def test_a_call_is_one_message_in_the_order_of_its_requests(self):
+        self.driver.loadbalancer_create(data_models.LoadBalancer(
+            loadbalancer_id=self.loadbalancer_id, vip_address='10.22.33.4',
+            vip_network_id=self.vip_network_id, listeners=[self.listener],
+            pools=[self.pool]))
+        self.assertEqual(
+            [ovn_const.REQ_TYPE_LB_CREATE, ovn_const.REQ_TYPE_LISTENER_CREATE,
+             ovn_const.REQ_TYPE_POOL_CREATE, ovn_const.REQ_TYPE_MEMBER_CREATE,
+             ovn_const.REQ_TYPE_HANDLE_MEMBER_DVR],
+            [request['type'] for request in self._sent()])
+
+    def test_nothing_is_sent_of_a_call_that_is_refused(self):
+        self.pool.members = [data_models.Member(
+            address='198.52.100.4', member_id=self.member_id,
+            pool_id=self.pool_id, protocol_port=99,
+            subnet_id=self.member_subnet_id, monitor_port=66)]
+        self.assertRaises(
+            exceptions.UnsupportedOptionError,
+            self.driver.loadbalancer_create, data_models.LoadBalancer(
+                loadbalancer_id=self.loadbalancer_id,
+                vip_address='10.22.33.4',
+                vip_network_id=self.vip_network_id, pools=[self.pool]))
+        self.send.assert_not_called()
+        self.assertIsNone(self.driver._requests)
+
+    def test_a_message_nobody_takes_is_an_error(self):
+        self.send.side_effect = Exception('no queue')
+        self.assertRaises(exceptions.DriverError,
+                          self.driver.member_create, self.member)
+
+    def test_the_ip_version_is_checked_with_what_octavia_has(self):
+        self.member.address = 'fc00::1'
+        self.assertRaises(exceptions.UnsupportedOptionError,
+                          self.driver.member_create, self.member)
+        self.lib.get_loadbalancer.return_value.additional_vips = [
+            {'ip_address': '2001:db8::5'}]
+        self.driver.member_create(self.member)
+        self.lib.get_pool.assert_called_with(self.pool_id)
+        self.assertEqual(1, self.send.call_count)
+
+    def test_with_the_helper_of_an_agent_it_is_done_there(self):
+        helper = mock.Mock()
+        driver = ovn_driver.OvnProviderDriver(helper=helper)
+        driver.listener_delete(self.listener)
+        self.assertEqual(1, helper.add_request.call_count)
+        self.send.assert_not_called()
+        driver.__del__()
+        helper.shutdown.assert_not_called()
+
+    def test_the_agent_tells_what_a_batch_changes(self):
+        self.driver.member_batch_update(self.pool_id, [self.member])
+        self.assertEqual(
+            [{'type': ovn_const.REQ_TYPE_MEMBER_BATCH_UPDATE,
+              'info': {'pool_id': self.pool_id, 'members': [
+                  {'id': self.member_id, 'address': '198.52.100.4',
+                   'protocol_port': 99, 'pool_id': self.pool_id,
+                   'subnet_id': self.member_subnet_id,
+                   'admin_state_up': True}]}}],
+            self._sent())
+
+    def test_health_checks_are_taken_as_supported(self):
+        self.driver.health_monitor_create(data_models.HealthMonitor(
+            healthmonitor_id=self.healthmonitor_id, pool_id=self.pool_id,
+            type='TCP', delay=5, timeout=3, max_retries=2,
+            max_retries_down=2))
+        self.assertEqual([ovn_const.REQ_TYPE_HM_CREATE],
+                         [request['type'] for request in self._sent()])

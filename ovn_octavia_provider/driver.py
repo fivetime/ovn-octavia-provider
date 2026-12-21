@@ -12,7 +12,7 @@
 #    License for the specific language governing permissions and limitations
 #    under the License.
 
-import copy
+import functools
 
 import netaddr
 import openstack
@@ -32,14 +32,46 @@ from ovn_octavia_provider.common import constants as ovn_const
 from ovn_octavia_provider.common import exceptions as ovn_exc
 from ovn_octavia_provider import helper as ovn_helper
 from ovn_octavia_provider.i18n import _
+from ovn_octavia_provider import rpc
 
 
 LOG = logging.getLogger(__name__)
 
 
+def _one_message(call):
+    """Send what a call of the driver asks for as one message.
+
+    Nothing is sent of a call that raises: Octavia takes it as refused.
+    """
+    @functools.wraps(call)
+    def wrapper(self, *args, **kwargs):
+        if not self._through_agent or self._requests is not None:
+            # Not through an agent, or part of a call that sends.
+            return call(self, *args, **kwargs)
+        self._requests = []
+        try:
+            result = call(self, *args, **kwargs)
+            requests = self._requests
+        finally:
+            self._requests = None
+        if requests:
+            try:
+                rpc.send(requests)
+            except Exception as e:
+                LOG.exception('Could not send the requests to an agent')
+                raise driver_exceptions.DriverError(
+                    user_fault_string=_('The load balancing service could '
+                                        'not take the request.'),
+                    operator_fault_string=_(
+                        'No OVN provider agent took the requests: %s') % e)
+        return result
+    return wrapper
+
+
 class OvnProviderDriver(driver_base.ProviderDriver):
 
-    def __init__(self):
+    def __init__(self, helper=None):
+        """:param helper: the one of an agent, for what it does itself."""
         super().__init__()
 
         # NOTE (froyo): Move inside init method in order to
@@ -49,12 +81,30 @@ class OvnProviderDriver(driver_base.ProviderDriver):
         # was imported, also to cover requirement from
         # OvnProviderHelper and intra references modules
         ovn_conf.register_opts()
-        self._ovn_helper = ovn_helper.OvnProviderHelper(notifier=False)
+        # Through an agent, this process asks Octavia and Neutron what it
+        # has to check and keeps no copy of OVN.
+        self._through_agent = (helper is None and
+                               ovn_conf.get_requests_through_agent())
+        self._own_helper = helper is None
+        self._ovn_helper = helper or ovn_helper.OvnProviderHelper(
+            notifier=False, connect=not self._through_agent)
+        # The requests of the call in progress, sent as one message.
+        self._requests = None
 
     def __del__(self):
-        self._ovn_helper.shutdown()
+        if self._own_helper:
+            self._ovn_helper.shutdown()
+
+    def _add_request(self, request):
+        if self._requests is None:
+            self._ovn_helper.add_request(request)
+        else:
+            self._requests.append(request)
 
     def _is_health_check_supported(self):
+        if self._through_agent:
+            # Every OVN with a Northbound this provider can use has it.
+            return True
         return self._ovn_helper.ovn_nbdb_api.is_col_present(
             'Load_Balancer', 'health_check')
 
@@ -192,11 +242,12 @@ class OvnProviderDriver(driver_base.ProviderDriver):
                         'admin_state_up': admin_state_up}
         return request_info
 
+    @_one_message
     def loadbalancer_create(self, loadbalancer):
         request = {'type': ovn_const.REQ_TYPE_LB_CREATE,
                    'info': self._get_loadbalancer_request_info(
                        loadbalancer)}
-        self._ovn_helper.add_request(request)
+        self._add_request(request)
 
         if not isinstance(loadbalancer.listeners, o_datamodels.UnsetType):
             for listener in loadbalancer.listeners:
@@ -213,12 +264,13 @@ class OvnProviderDriver(driver_base.ProviderDriver):
                 ]
                 self._members_create(members)
 
+    @_one_message
     def loadbalancer_delete(self, loadbalancer, cascade=False):
         request_info = {'id': loadbalancer.loadbalancer_id,
                         'cascade': cascade}
         request = {'type': ovn_const.REQ_TYPE_LB_DELETE,
                    'info': request_info}
-        self._ovn_helper.add_request(request)
+        self._add_request(request)
 
     def loadbalancer_failover(self, loadbalancer_id):
         msg = _('OVN provider does not support loadbalancer failover')
@@ -226,6 +278,7 @@ class OvnProviderDriver(driver_base.ProviderDriver):
             user_fault_string=msg,
             operator_fault_string=msg)
 
+    @_one_message
     def loadbalancer_update(self, old_loadbalancer, new_loadbalancer):
         request_info = {'id': new_loadbalancer.loadbalancer_id}
         if not isinstance(
@@ -233,9 +286,10 @@ class OvnProviderDriver(driver_base.ProviderDriver):
             request_info['admin_state_up'] = new_loadbalancer.admin_state_up
         request = {'type': ovn_const.REQ_TYPE_LB_UPDATE,
                    'info': request_info}
-        self._ovn_helper.add_request(request)
+        self._add_request(request)
 
     # Pool
+    @_one_message
     def pool_create(self, pool):
         self._check_for_supported_protocols(pool.protocol)
         self._check_for_supported_algorithms(pool.lb_algorithm)
@@ -255,11 +309,12 @@ class OvnProviderDriver(driver_base.ProviderDriver):
             self._check_for_supported_session_persistence(
                 pool.session_persistence)
             request['info']['session_persistence'] = pool.session_persistence
-        self._ovn_helper.add_request(request)
+        self._add_request(request)
         if pool.healthmonitor is not None and not isinstance(
                 pool.healthmonitor, o_datamodels.UnsetType):
             self.health_monitor_create(pool.healthmonitor)
 
+    @_one_message
     def pool_delete(self, pool):
         if pool.healthmonitor:
             self.health_monitor_delete(pool.healthmonitor)
@@ -272,8 +327,9 @@ class OvnProviderDriver(driver_base.ProviderDriver):
                         'loadbalancer_id': pool.loadbalancer_id}
         request = {'type': ovn_const.REQ_TYPE_POOL_DELETE,
                    'info': request_info}
-        self._ovn_helper.add_request(request)
+        self._add_request(request)
 
+    @_one_message
     def pool_update(self, old_pool, new_pool):
         if not isinstance(new_pool.protocol, o_datamodels.UnsetType):
             self._check_for_supported_protocols(new_pool.protocol)
@@ -293,8 +349,9 @@ class OvnProviderDriver(driver_base.ProviderDriver):
                 new_pool.session_persistence)
         request = {'type': ovn_const.REQ_TYPE_POOL_UPDATE,
                    'info': request_info}
-        self._ovn_helper.add_request(request)
+        self._add_request(request)
 
+    @_one_message
     def listener_create(self, listener):
         self._check_for_supported_protocols(listener.protocol)
         self._check_for_allowed_cidrs(listener.allowed_cidrs)
@@ -309,8 +366,9 @@ class OvnProviderDriver(driver_base.ProviderDriver):
                         'admin_state_up': admin_state_up}
         request = {'type': ovn_const.REQ_TYPE_LISTENER_CREATE,
                    'info': request_info}
-        self._ovn_helper.add_request(request)
+        self._add_request(request)
 
+    @_one_message
     def listener_delete(self, listener):
         request_info = {'id': listener.listener_id,
                         'loadbalancer_id': listener.loadbalancer_id,
@@ -318,8 +376,9 @@ class OvnProviderDriver(driver_base.ProviderDriver):
                         'protocol': listener.protocol}
         request = {'type': ovn_const.REQ_TYPE_LISTENER_DELETE,
                    'info': request_info}
-        self._ovn_helper.add_request(request)
+        self._add_request(request)
 
+    @_one_message
     def listener_update(self, old_listener, new_listener):
         self._check_for_allowed_cidrs(new_listener.allowed_cidrs)
 
@@ -337,7 +396,7 @@ class OvnProviderDriver(driver_base.ProviderDriver):
 
         request = {'type': ovn_const.REQ_TYPE_LISTENER_UPDATE,
                    'info': request_info}
-        self._ovn_helper.add_request(request)
+        self._add_request(request)
 
     # Member
     def _check_monitor_options(self, member):
@@ -356,15 +415,34 @@ class OvnProviderDriver(driver_base.ProviderDriver):
                 user_fault_string=msg,
                 operator_fault_string=msg)
 
+    def _lb_vips(self, pool_id):
+        """The VIP and additional VIPs of the load balancer of a pool."""
+        if not self._through_agent:
+            _, ovn_lb = self._ovn_helper._find_ovn_lb_by_pool_id(pool_id)
+            if not ovn_lb:
+                return []
+            lb_vips = [ovn_lb.external_ids.get(
+                ovn_const.LB_EXT_IDS_VIP_KEY)]
+            if ovn_const.LB_EXT_IDS_ADDIT_VIP_KEY in ovn_lb.external_ids:
+                lb_vips.extend(ovn_lb.external_ids.get(
+                    ovn_const.LB_EXT_IDS_ADDIT_VIP_KEY).split(','))
+            return lb_vips
+        lib = self._ovn_helper._octavia_driver_lib
+        pool = lib.get_pool(pool_id)
+        lb = lib.get_loadbalancer(pool.loadbalancer_id) if pool else None
+        if not lb:
+            return []
+        lb_vips = [lb.vip_address]
+        additional = lb.additional_vips
+        if additional and not isinstance(additional,
+                                         o_datamodels.UnsetType):
+            lb_vips.extend(vip['ip_address'] for vip in additional)
+        return lb_vips
+
     def _ip_version_differs(self, member):
-        _, ovn_lb = self._ovn_helper._find_ovn_lb_by_pool_id(member.pool_id)
-        if not ovn_lb:
+        lb_vips = self._lb_vips(member.pool_id)
+        if not lb_vips:
             return False
-        lb_vips = [ovn_lb.external_ids.get(
-            ovn_const.LB_EXT_IDS_VIP_KEY)]
-        if ovn_const.LB_EXT_IDS_ADDIT_VIP_KEY in ovn_lb.external_ids:
-            lb_vips.extend(ovn_lb.external_ids.get(
-                ovn_const.LB_EXT_IDS_ADDIT_VIP_KEY).split(','))
 
         # NOTE(froyo): Allow mixing member IP version when VIP LB and any
         # additional vip is also mixing version
@@ -377,6 +455,7 @@ class OvnProviderDriver(driver_base.ProviderDriver):
         else:
             return vip_version != (netaddr.IPNetwork(member.address).version)
 
+    @_one_message
     def member_create(self, member):
         self._members_create([member])
 
@@ -427,12 +506,13 @@ class OvnProviderDriver(driver_base.ProviderDriver):
 
         request = {'type': ovn_const.REQ_TYPE_MEMBER_CREATE,
                    'info': request_info}
-        self._ovn_helper.add_request(request)
+        self._add_request(request)
 
         request = {'type': ovn_const.REQ_TYPE_HANDLE_MEMBER_DVR,
                    'info': request_info_dvr}
-        self._ovn_helper.add_request(request)
+        self._add_request(request)
 
+    @_one_message
     def member_delete(self, member):
         self._members_delete([member])
 
@@ -476,12 +556,13 @@ class OvnProviderDriver(driver_base.ProviderDriver):
 
         request = {'type': ovn_const.REQ_TYPE_MEMBER_DELETE,
                    'info': request_info}
-        self._ovn_helper.add_request(request)
+        self._add_request(request)
 
         request = {'type': ovn_const.REQ_TYPE_HANDLE_MEMBER_DVR,
                    'info': request_info_dvr}
-        self._ovn_helper.add_request(request)
+        self._add_request(request)
 
+    @_one_message
     def member_update(self, old_member, new_member):
         # Validate monitoring options if present
         self._check_member_monitor_options(new_member)
@@ -496,21 +577,13 @@ class OvnProviderDriver(driver_base.ProviderDriver):
             request_info['admin_state_up'] = new_member.admin_state_up
         request = {'type': ovn_const.REQ_TYPE_MEMBER_UPDATE,
                    'info': [request_info]}
-        self._ovn_helper.add_request(request)
+        self._add_request(request)
 
+    @_one_message
     def member_batch_update(self, pool_id, members):
-        request_list = []
-        pool_key, ovn_lb = self._ovn_helper._find_ovn_lb_by_pool_id(pool_id)
-        external_ids = copy.deepcopy(ovn_lb.external_ids)
-        pool = external_ids[pool_key]
-        existing_members = pool.split(',') if pool else []
-        members_to_delete = copy.copy(existing_members)
         pool_subnet_id = None
         pool_subnet_cidr = None
-        request_info_create = []
-        request_info_update = []
-        request_info_delete = []
-        request_info_dvr_delete = []
+        request_info = []
         for member in members:
             # NOTE(froyo): in order to keep sync with Octavia DB, we raise
             # not supporting exceptions as soon as posible, considering the
@@ -547,71 +620,25 @@ class OvnProviderDriver(driver_base.ProviderDriver):
             admin_state_up = member.admin_state_up
             if isinstance(admin_state_up, o_datamodels.UnsetType):
                 admin_state_up = True
-
-            member_info = self._ovn_helper._get_member_info(member)
-            request_info = {
+            request_info.append({
                 'id': member.member_id,
                 'address': member.address,
                 'protocol_port': member.protocol_port,
                 'pool_id': member.pool_id,
                 'subnet_id': member.subnet_id,
-                'admin_state_up': admin_state_up}
+                'admin_state_up': admin_state_up})
 
-            if member_info not in existing_members:
-                request_info_create.append(request_info)
-            else:
-                # If member exists in pool, then Update
-                request_info_update.append(request_info)
-                # Remove all updating members so only deleted ones are left
-                members_to_delete.remove(member_info)
-
-        for member in members_to_delete:
-            member_info = member.split('_')
-            member_ip, member_port, subnet_id, member_id = (
-                self._ovn_helper._extract_member_info(member)[0])
-            request_info = {
-                'id': member_info[1],
-                'address': member_ip,
-                'protocol_port': member_port,
-                'pool_id': pool_id}
-            if len(member_info) == 4:
-                request_info['subnet_id'] = subnet_id
-            request_info_delete.append(request_info)
-
-            # NOTE(mjozefcz): If LB has FIP on VIP
-            # and member had FIP we can decentralize
-            # the traffic now.
-            request_info = {
-                'id': member_id,
-                'address': member_ip,
-                'pool_id': pool_id,
-                'action': ovn_const.REQ_INFO_MEMBER_DELETED}
-            if len(member_info) == 4:
-                request_info['subnet_id'] = subnet_id
-            request_info_dvr_delete.append(request_info)
-
-        if request_info_create:
-            request = {'type': ovn_const.REQ_TYPE_MEMBER_CREATE,
-                       'info': request_info_create}
-            request_list.append(request)
-
-        if request_info_update:
-            request = {'type': ovn_const.REQ_TYPE_MEMBER_UPDATE,
-                       'info': request_info_update}
-            request_list.append(request)
-
-        if request_info_delete:
-            request = {'type': ovn_const.REQ_TYPE_MEMBER_DELETE,
-                       'info': request_info_delete}
-            request_list.append(request)
-
-        if request_info_dvr_delete:
-            request = {'type': ovn_const.REQ_TYPE_HANDLE_MEMBER_DVR,
-                       'info': request_info_dvr_delete}
-            request_list.append(request)
-
-        for request in request_list:
-            self._ovn_helper.add_request(request)
+        if self._through_agent:
+            # What to create, update and delete is told by what OVN has,
+            # which the agent knows.
+            self._add_request(
+                {'type': ovn_const.REQ_TYPE_MEMBER_BATCH_UPDATE,
+                 'info': {constants.POOL_ID: pool_id,
+                          constants.MEMBERS: request_info}})
+            return
+        for request in self._ovn_helper.member_batch_requests(
+                pool_id, request_info):
+            self._add_request(request)
 
     def create_vip_port(self, lb_id, project_id, vip_dict,
                         additional_vip_dicts=None):
@@ -687,6 +714,7 @@ class OvnProviderDriver(driver_base.ProviderDriver):
                     user_fault_string=msg,
                     operator_fault_string=msg)
 
+    @_one_message
     def health_monitor_create(self, healthmonitor):
         self._validate_hm_support(healthmonitor)
         admin_state_up = healthmonitor.admin_state_up
@@ -702,8 +730,9 @@ class OvnProviderDriver(driver_base.ProviderDriver):
                         'admin_state_up': admin_state_up}
         request = {'type': ovn_const.REQ_TYPE_HM_CREATE,
                    'info': request_info}
-        self._ovn_helper.add_request(request)
+        self._add_request(request)
 
+    @_one_message
     def health_monitor_update(self, old_healthmonitor, new_healthmonitor):
         self._validate_hm_support(new_healthmonitor, action='update')
         admin_state_up = new_healthmonitor.admin_state_up
@@ -718,14 +747,15 @@ class OvnProviderDriver(driver_base.ProviderDriver):
                         'admin_state_up': admin_state_up}
         request = {'type': ovn_const.REQ_TYPE_HM_UPDATE,
                    'info': request_info}
-        self._ovn_helper.add_request(request)
+        self._add_request(request)
 
+    @_one_message
     def health_monitor_delete(self, healthmonitor):
         request_info = {'id': healthmonitor.healthmonitor_id,
                         'pool_id': healthmonitor.pool_id}
         request = {'type': ovn_const.REQ_TYPE_HM_DELETE,
                    'info': request_info}
-        self._ovn_helper.add_request(request)
+        self._add_request(request)
 
     def _ensure_loadbalancer(self, loadbalancer):
         try:
@@ -906,6 +936,45 @@ class OvnProviderDriver(driver_base.ProviderDriver):
                     "Neutron. Please run command `neutron-ovn-db-sync-util` "
                     "first to sync OVN DB with Neutron DB.")
 
+    def provider_loadbalancer(self, lb_id):
+        """The load balancer and all it has, as Octavia has them."""
+        provider_lb = (
+            self._ovn_helper._octavia_driver_lib.get_loadbalancer(lb_id)
+        )
+
+        listeners = provider_lb.listeners or []
+        provider_lb.listeners = [
+            o_datamodels.Listener.from_dict(listener)
+            for listener in listeners
+        ] if listeners else o_datamodels.Unset
+
+        pools = provider_lb.pools or []
+        provider_pools = []
+        for pool in pools:
+            provider_pool = o_datamodels.Pool.from_dict(pool)
+            # format member provider
+            members = provider_pool.members
+            if not isinstance(members, o_datamodels.UnsetType) and members:
+                provider_pool.members = [
+                    o_datamodels.Member.from_dict(m)
+                    for m in members]
+            else:
+                provider_pool.members = o_datamodels.Unset
+
+            # format healthmonitor provider
+            if not isinstance(
+                    provider_pool.healthmonitor, o_datamodels.UnsetType
+            ) and provider_pool.healthmonitor is not None:
+                provider_pool.healthmonitor = \
+                    o_datamodels.HealthMonitor.from_dict(
+                        provider_pool.healthmonitor)
+            provider_pools.append(provider_pool)
+
+        provider_lb.pools = (
+            provider_pools if provider_pools else o_datamodels.Unset
+        )
+        return provider_lb
+
     def do_sync(self, **lb_filters):
         LOG.info(f"Starting sync OVN DB with Loadbalancer filter {lb_filters}")
         octavia_client = clients.get_octavia_client()
@@ -913,40 +982,6 @@ class OvnProviderDriver(driver_base.ProviderDriver):
         lbs = self._ovn_helper.get_octavia_lbs(octavia_client, **lb_filters)
         for lb in lbs:
             LOG.info(f"Starting sync OVN DB with Loadbalancer {lb.name}")
-            provider_lb = (
-                self._ovn_helper._octavia_driver_lib.get_loadbalancer(lb.id)
-            )
-
-            listeners = provider_lb.listeners or []
-            provider_lb.listeners = [
-                o_datamodels.Listener.from_dict(listener)
-                for listener in listeners
-            ] if listeners else o_datamodels.Unset
-
-            pools = provider_lb.pools or []
-            provider_pools = []
-            for pool in pools:
-                provider_pool = o_datamodels.Pool.from_dict(pool)
-                # format member provider
-                members = provider_pool.members
-                if not isinstance(members, o_datamodels.UnsetType) and members:
-                    provider_pool.members = [
-                        o_datamodels.Member.from_dict(m)
-                        for m in members]
-                else:
-                    provider_pool.members = o_datamodels.Unset
-
-                # format healthmonitor provider
-                if not isinstance(
-                        provider_pool.healthmonitor, o_datamodels.UnsetType
-                ) and provider_pool.healthmonitor is not None:
-                    provider_pool.healthmonitor = \
-                        o_datamodels.HealthMonitor.from_dict(
-                            provider_pool.healthmonitor)
-                provider_pools.append(provider_pool)
-
-            provider_lb.pools = (
-                provider_pools if provider_pools else o_datamodels.Unset
-            )
+            provider_lb = self.provider_loadbalancer(lb.id)
             self._ensure_loadbalancer(provider_lb)
             self._fip_sync(provider_lb)

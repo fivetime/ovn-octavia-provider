@@ -13,19 +13,33 @@
 #    under the License.
 
 from concurrent import futures
+import socket
 
 from oslo_log import log as logging
 
 from ovn_octavia_provider.common import config as ovn_conf
 from ovn_octavia_provider import event as ovn_event
 from ovn_octavia_provider import helper as ovn_helper
+from ovn_octavia_provider import lost_requests
 from ovn_octavia_provider import maintenance
 from ovn_octavia_provider.ovsdb import impl_idl_ovn
+from ovn_octavia_provider import rpc
 
 
 LOG = logging.getLogger(__name__)
 
 OVN_EVENT_LOCK_NAME = "neutron_ovn_octavia_event_lock"
+
+
+def _take_requests(helper):
+    """Take what the API sends when it keeps no copy of OVN itself."""
+    try:
+        return rpc.start_server(helper, socket.gethostname())
+    except Exception:
+        # An API that does send would have nobody to send to and says so.
+        LOG.exception('Cannot take the requests of the API from the '
+                      'message bus')
+        return None
 
 
 def OvnProviderAgent(exit_event):
@@ -78,11 +92,20 @@ def OvnProviderAgent(exit_event):
     maintenance_thread.add_periodics(
         maintenance.DeadChassisPeriodics(
             helper, sb_idl, sb_api))
+    maintenance_thread.add_periodics(
+        lost_requests.LostRequests(helper, lambda: sb_idl.has_lock))
     maintenance_thread.start()
+
+    # Only now that OVN is loaded: until then another agent takes them, or
+    # they wait in the queue.
+    request_server = _take_requests(helper)
 
     LOG.info('OVN provider agent has started.')
     exit_event.wait()
     LOG.info('OVN provider agent is exiting.')
+    if request_server:
+        request_server.stop()
+        request_server.wait()
     nb_handler.unwatch_events(events)
     event_lock.stop()
     sb_idl.notify_handler.unwatch_events(sb_events)

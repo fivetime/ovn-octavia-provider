@@ -107,6 +107,21 @@ ovn_opts = [
                       'request that has to wait, for Neutron or for its '
                       'status to be accepted, holds up every other load '
                       'balancer of the process.')),
+    cfg.BoolOpt('requests_through_agent',
+                default=False,
+                help=_('Have the API send what it is asked to the driver '
+                       'agents over the message bus, and keep no copy of '
+                       'the OVN Northbound itself. Every driver agent has '
+                       'to run a version that takes those messages before '
+                       'this is set.')),
+    cfg.IntOpt('lost_request_timeout',
+               default=300,
+               min=0,
+               help=_('With requests_through_agent, the seconds a load '
+                      'balancer may wait for a change no agent has a '
+                      'request for, before the agent holding the event lock '
+                      'does it from what Octavia has: the message was lost. '
+                      '0 leaves such a load balancer waiting.')),
 ]
 
 neutron_opts = [
@@ -266,6 +281,14 @@ def get_ovn_ovsdb_probe_interval():
 
 def get_request_workers():
     return cfg.CONF.ovn.request_workers
+
+
+def get_requests_through_agent():
+    return cfg.CONF.ovn.requests_through_agent
+
+
+def get_lost_request_timeout():
+    return cfg.CONF.ovn.lost_request_timeout
 
 
 def get_dead_chassis_check_interval():

@@ -64,6 +64,11 @@ class OrderedWorkers:
                 self._enqueue(key, request)
             self._changed.notify()
 
+    def has(self, key):
+        """Whether a request of the key waits or runs, or may be held."""
+        with self._changed:
+            return key in self._waiting or bool(self._held)
+
     def close(self):
         """Accept nothing more; the threads end once all is done."""
         with self._changed:
