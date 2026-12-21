@@ -176,6 +176,9 @@ class TestNoGarbageCollection(base_test.TestOvnOctaviaBase):
         super().setUp()
         self.addCleanup(gc.enable)
         gc.enable()
+        self.passes = mock.Mock()
+        for name in 'freeze', 'unfreeze', 'collect':
+            mock.patch.object(gc, name, getattr(self.passes, name)).start()
         self.no_gc = ovsdb_monitor._NoGarbageCollection()
         mock.patch.object(ovsdb_monitor, 'NO_GC', self.no_gc).start()
 
@@ -186,6 +189,25 @@ class TestNoGarbageCollection(base_test.TestOvnOctaviaBase):
         self.assertFalse(gc.isenabled())
         self.no_gc.stop()
         self.assertTrue(gc.isenabled())
+
+    def test_what_was_loaded_is_set_aside(self):
+        self.no_gc.start()
+        self.no_gc.start()
+        self.no_gc.stop()
+        self.assertEqual([], self.passes.mock_calls)
+        self.no_gc.stop()
+        self.assertEqual([mock.call.freeze()], self.passes.mock_calls)
+
+    def test_a_pass_for_what_a_copy_that_loads_again_leaves(self):
+        self.no_gc.start()
+        self.no_gc.stop()
+        self.passes.reset_mock()
+        self.no_gc.start()
+        self.assertEqual([], self.passes.mock_calls)
+        self.no_gc.stop()
+        self.assertEqual(
+            [mock.call.unfreeze(), mock.call.collect(), mock.call.freeze()],
+            self.passes.mock_calls)
 
     def test_left_off_when_it_was(self):
         gc.disable()

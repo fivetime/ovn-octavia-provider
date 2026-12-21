@@ -387,16 +387,16 @@ class RowIndex:
         idl.tables[cls.TABLE].rows.indexes[cls.NAME] = cls()
 
     @staticmethod
-    def values(datum):
-        """The values to find a row by, from the datum of COLUMN."""
+    def values(value):
+        """The values to find a row by, from what COLUMN holds."""
         raise NotImplementedError()
 
     def _values(self, row):
         # The attribute of the row would give the value of our own
         # transaction in flight, which may never be committed. There is no
         # data yet in a row that such a transaction inserts.
-        datum = (row._data or {}).get(self.COLUMN)
-        return set() if datum is None else set(self.values(datum))
+        value = ovsdb_monitor.committed(row, self.COLUMN)
+        return set() if value is None else set(self.values(value))
 
     def add(self, row):
         for value in self._values(row):
@@ -422,13 +422,6 @@ class RowIndex:
         return (held,) if isinstance(held, uuidlib.UUID) else tuple(held)
 
 
-def _map_value(datum, key):
-    for atom, value in datum.values.items():
-        if atom.value == key:
-            return value.value
-    return None
-
-
 class IpPortMappingIndex(RowIndex):
     """Load balancers by the values of their ip_port_mappings.
 
@@ -440,8 +433,8 @@ class IpPortMappingIndex(RowIndex):
     NAME = 'ip_port_mapping_values'
 
     @staticmethod
-    def values(datum):
-        return [value.value for value in datum.values.values()]
+    def values(mappings):
+        return mappings.values()
 
 
 class PoolKeyIndex(RowIndex):
@@ -451,9 +444,9 @@ class PoolKeyIndex(RowIndex):
     NAME = 'pool_keys'
 
     @staticmethod
-    def values(datum):
-        return [atom.value for atom in datum.values
-                if atom.value.startswith(ovn_const.LB_EXT_IDS_POOL_PREFIX)]
+    def values(external_ids):
+        return [key for key in external_ids
+                if key.startswith(ovn_const.LB_EXT_IDS_POOL_PREFIX)]
 
 
 class LbHealthMonitorIndex(RowIndex):
@@ -463,8 +456,8 @@ class LbHealthMonitorIndex(RowIndex):
     NAME = 'lb_health_monitors'
 
     @staticmethod
-    def values(datum):
-        stored = _map_value(datum, ovn_const.LB_EXT_IDS_HMS_KEY)
+    def values(external_ids):
+        stored = external_ids.get(ovn_const.LB_EXT_IDS_HMS_KEY)
         if not stored:
             return []
         try:
@@ -483,8 +476,8 @@ class HealthCheckMonitorIndex(RowIndex):
     NAME = 'health_check_monitor'
 
     @staticmethod
-    def values(datum):
-        hm_id = _map_value(datum, ovn_const.LB_EXT_IDS_HM_KEY)
+    def values(external_ids):
+        hm_id = external_ids.get(ovn_const.LB_EXT_IDS_HM_KEY)
         return [hm_id] if hm_id else []
 
 
@@ -499,10 +492,10 @@ class RouterPortNetworkIndex(RowIndex):
     NAME = 'router_port_network'
 
     @staticmethod
-    def values(datum):
-        network = _map_value(datum, ovn_const.OVN_NETWORK_NAME_EXT_ID_KEY)
+    def values(external_ids):
+        network = external_ids.get(ovn_const.OVN_NETWORK_NAME_EXT_ID_KEY)
         gateway = strutils.bool_from_string(
-            _map_value(datum, ovn_const.OVN_ROUTER_IS_EXT_GW))
+            external_ids.get(ovn_const.OVN_ROUTER_IS_EXT_GW))
         return [utils.ovn_name(network)] if network and not gateway else []
 
 
@@ -513,8 +506,9 @@ class ServiceMonitorPortIndex(RowIndex):
     NAME = 'service_monitor_port'
 
     @staticmethod
-    def values(datum):
-        return [atom.value for atom in datum.values]
+    def values(name):
+        # A list where the schema of the server has the column optional.
+        return name if isinstance(name, list) else [name]
 
 
 class ServiceMonitorChassisIndex(RowIndex):
@@ -524,8 +518,9 @@ class ServiceMonitorChassisIndex(RowIndex):
     NAME = 'service_monitor_chassis'
 
     @staticmethod
-    def values(datum):
-        return [atom.value for atom in datum.values]
+    def values(name):
+        # A list where the schema of the server has the column optional.
+        return name if isinstance(name, list) else [name]
 
 
 def _register(helper, tables):
