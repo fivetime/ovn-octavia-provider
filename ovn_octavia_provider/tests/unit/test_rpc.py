@@ -74,3 +74,11 @@ class TestRequests(ovn_base.TestOvnOctaviaBase):
         self._batch()
         self.helper.add_request.assert_not_called()
         self.helper.fail_pool.assert_called_once_with('p')
+
+    def test_every_agent_takes_them_under_one_name(self):
+        with mock.patch.object(rpc.messaging, 'get_rpc_server') as server, \
+                mock.patch.object(rpc.messaging, 'get_rpc_transport'):
+            self.assertIs(server.return_value, rpc.start_server(self.helper))
+        target = server.call_args.args[1]
+        self.assertEqual((rpc.TOPIC, 'agent'), (target.topic, target.server))
+        server.return_value.start.assert_called_once_with()

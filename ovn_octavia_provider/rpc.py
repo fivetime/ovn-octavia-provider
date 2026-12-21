@@ -31,6 +31,10 @@ LOG = logging.getLogger(__name__)
 
 TOPIC = 'ovn_octavia_provider_requests'
 VERSION = '1.0'
+# One name for every agent. A message is for whichever takes it and none is
+# ever for one of them, and a queue named after an agent stayed behind with
+# no one on it each time the agent got another name, as a pod does.
+SERVER = 'agent'
 # What stands for a value Octavia left unset, which is not None.
 UNSET = {'__unset__': True}
 
@@ -105,11 +109,11 @@ class RequestEndpoint:
             self._helper.add_request(request)
 
 
-def start_server(helper, host):
+def start_server(helper):
     """Take the requests of the API. The caller stops what it returns."""
     server = messaging.get_rpc_server(
         messaging.get_rpc_transport(cfg.CONF),
-        messaging.Target(topic=TOPIC, server=host),
+        messaging.Target(topic=TOPIC, server=SERVER),
         [RequestEndpoint(helper)], executor='threading')
     server.start()
     return server

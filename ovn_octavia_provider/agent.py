@@ -13,7 +13,6 @@
 #    under the License.
 
 from concurrent import futures
-import socket
 
 from oslo_log import log as logging
 
@@ -34,7 +33,7 @@ OVN_EVENT_LOCK_NAME = "neutron_ovn_octavia_event_lock"
 def _take_requests(helper):
     """Take what the API sends when it keeps no copy of OVN itself."""
     try:
-        return rpc.start_server(helper, socket.gethostname())
+        return rpc.start_server(helper)
     except Exception:
         # An API that does send would have nobody to send to and says so.
         LOG.exception('Cannot take the requests of the API from the '
