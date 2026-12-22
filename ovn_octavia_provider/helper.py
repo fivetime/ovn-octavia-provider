@@ -4757,6 +4757,12 @@ class OvnProviderHelper():
             LOG.debug("Load balancer information not found")
             return
 
+        # NOTE: another provider may keep rows of its own in this table.
+        # A row of this one that has a monitor has a pool.
+        ovn_lbs = [
+            ovn_lb for ovn_lb in ovn_lbs or []
+            if any(ovn_const.LB_EXT_IDS_POOL_PREFIX in key
+                   for key in ovn_lb.external_ids)]
         if not ovn_lbs:
             LOG.debug("Load balancer not found")
             return

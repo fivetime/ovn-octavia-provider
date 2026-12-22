@@ -7030,6 +7030,29 @@ class TestOvnProviderHelper(ovn_base.TestOvnOctaviaBase):
         self.hm_update_event.run('update', row, mock.ANY)
         self.mock_add_request.assert_not_called()
 
+    def test_hm_update_event_row_of_another_provider(self):
+        foreign = fakes.FakeOvsdbRow.create_one_ovsdb_row(
+            attrs={'external_ids': {'incus:switches': 'neutron-foo'}})
+        self.helper.ovn_nbdb_api.lb_find_by_ip_port_mapping.return_value.\
+            execute.return_value = [foreign, self.ovn_hm_lb]
+        event = ovn_event.ServiceMonitorUpdateEvent(self.helper)
+        row = fakes.FakeOvsdbRow.create_one_ovsdb_row(
+            attrs={'ip': self.member_address,
+                   'logical_port': 'a-logical-port',
+                   'src_ip': '10.22.33.4',
+                   'port': self.member_port,
+                   'protocol': self.ovn_hm_lb.protocol,
+                   'status': ovn_const.HM_EVENT_MEMBER_PORT_OFFLINE})
+        event.run('update', row, mock.ANY)
+        (request,), _ = self.mock_add_request.call_args
+        self.assertEqual([self.ovn_hm_lb], request['info']['ovn_lbs'])
+
+        self.mock_add_request.reset_mock()
+        self.helper.ovn_nbdb_api.lb_find_by_ip_port_mapping.return_value.\
+            execute.return_value = [foreign]
+        event.run('update', row, mock.ANY)
+        self.mock_add_request.assert_not_called()
+
     def test_hm_update_event_lb_row_not_found(self):
         self.helper.ovn_nbdb_api.lb_find_by_ip_port_mapping.\
             side_effect = [idlutils.RowNotFound]

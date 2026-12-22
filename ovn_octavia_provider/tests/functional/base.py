@@ -895,9 +895,11 @@ class TestOvnOctaviaBase(base.TestOVNFunctionalBase,
                  'members': member_statuses,
                  'loadbalancers': [{
                      "id": p.loadbalancer_id,
-                     "provisioning_status": o_constants.ACTIVE}],
+                     "provisioning_status": o_constants.ACTIVE,
+                     "operating_status": o_constants.ONLINE}],
                  'pools': [{"id": p.pool_id,
-                            "provisioning_status": o_constants.ACTIVE}],
+                            "provisioning_status": o_constants.ACTIVE,
+                            "operating_status": o_constants.ONLINE}],
                  'listeners': []})
 
         if p.members:
@@ -1188,8 +1190,10 @@ class TestOvnOctaviaBase(base.TestOVNFunctionalBase,
         pool = self._get_pool_from_lb_data(lb_data, pool_id=pool_id)
         hm = pool.healthmonitor
         pool.healthmonitor = None
+        # The statuses are worked out again without the monitor.
         pool_status = {'id': pool.pool_id,
-                       'provisioning_status': o_constants.ACTIVE}
+                       'provisioning_status': o_constants.ACTIVE,
+                       'operating_status': o_constants.ONLINE}
         pool_listeners = self._get_pool_listeners(lb_data, pool_id)
         expected_listener_status = [
             {'id': listener.listener_id,
@@ -1208,7 +1212,8 @@ class TestOvnOctaviaBase(base.TestOVNFunctionalBase,
         expected_status = {
             'pools': [pool_status],
             'loadbalancers': [{"id": pool.loadbalancer_id,
-                               "provisioning_status": o_constants.ACTIVE}],
+                               "provisioning_status": o_constants.ACTIVE,
+                               "operating_status": o_constants.ONLINE}],
             'members': expected_member_status,
             'listeners': expected_listener_status,
             'healthmonitors': [expected_hm_status]}
