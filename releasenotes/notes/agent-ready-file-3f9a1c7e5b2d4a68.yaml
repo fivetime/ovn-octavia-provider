@@ -1,0 +1,7 @@
+---
+features:
+  - |
+    The new option ``[ovn] agent_ready_file`` names a file the provider agent
+    writes its process ID to once it takes the requests of the API, and
+    removes when it stops. A readiness probe that checks it lets agents be
+    replaced one after another, with one always taking requests.

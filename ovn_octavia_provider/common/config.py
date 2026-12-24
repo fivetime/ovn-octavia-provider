@@ -142,6 +142,11 @@ ovn_opts = [
                       'request for, before the agent holding the event lock '
                       'does it from what Octavia has: the message was lost. '
                       '0 leaves such a load balancer waiting.')),
+    cfg.StrOpt('agent_ready_file',
+               help=_('A file the agent writes its process ID to once it '
+                      'takes the requests of the API, and removes when it '
+                      'stops. A readiness probe can tell from it when a new '
+                      'agent may replace an old one. Unset writes none.')),
 ]
 
 neutron_opts = [
@@ -317,6 +322,10 @@ def get_requests_through_agent():
 
 def get_lost_request_timeout():
     return cfg.CONF.ovn.lost_request_timeout
+
+
+def get_agent_ready_file():
+    return cfg.CONF.ovn.agent_ready_file
 
 
 def get_dead_chassis_check_interval():

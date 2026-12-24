@@ -13,6 +13,7 @@
 #    under the License.
 
 from concurrent import futures
+import os
 
 from oslo_log import log as logging
 
@@ -41,6 +42,21 @@ def _take_requests(helper):
         return None
 
 
+def _set_ready(ready):
+    """Say in the ready file, if one is set, whether requests are taken."""
+    path = ovn_conf.get_agent_ready_file()
+    if not path:
+        return
+    try:
+        if ready:
+            with open(path, 'w') as ready_file:
+                ready_file.write(str(os.getpid()))
+        elif os.path.exists(path):
+            os.remove(path)
+    except OSError:
+        LOG.exception('Cannot update the ready file %s', path)
+
+
 def OvnProviderAgent(exit_event):
 
     # NOTE (froyo): Move inside class in order to avoid
@@ -50,6 +66,8 @@ def OvnProviderAgent(exit_event):
     # was imported, also to cover requirement from
     # OvnProviderHelper and intra references modules
     ovn_conf.register_opts()
+    # One left by an agent that was killed would call this one ready.
+    _set_ready(False)
 
     # One connection holds the lock for the events of the Northbound, and
     # another the only copy of it: the requests, the events and the
@@ -100,10 +118,12 @@ def OvnProviderAgent(exit_event):
     # Only now that OVN is loaded: until then another agent takes them, or
     # they wait in the queue.
     request_server = _take_requests(helper)
+    _set_ready(bool(request_server))
 
     LOG.info('OVN provider agent has started.')
     exit_event.wait()
     LOG.info('OVN provider agent is exiting.')
+    _set_ready(False)
     if request_server:
         request_server.stop()
         request_server.wait()
