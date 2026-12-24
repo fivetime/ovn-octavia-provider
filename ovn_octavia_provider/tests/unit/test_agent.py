@@ -11,9 +11,13 @@
 #    License for the specific language governing permissions and limitations
 #    under the License.
 #
+import os
 from unittest import mock
 
+import fixtures
+
 from ovn_octavia_provider import agent as ovn_agent
+from ovn_octavia_provider.common import config as ovn_conf
 from ovn_octavia_provider import lost_requests
 from ovn_octavia_provider.ovsdb import impl_idl_ovn
 from ovn_octavia_provider import rpc
@@ -52,6 +56,37 @@ class TestOvnProviderAgent(ovn_base.TestOvnOctaviaBase):
         self.server.side_effect = Exception('no transport')
         ovn_agent.OvnProviderAgent(mock.MagicMock())
         self.lock.return_value.stop.assert_called_once_with()
+
+    def _ready_file(self):
+        path = os.path.join(self.useFixture(fixtures.TempDir()).path, 'ready')
+        ovn_conf.register_opts()
+        ovn_conf.cfg.CONF.set_override('agent_ready_file', path, group='ovn')
+        self.addCleanup(ovn_conf.cfg.CONF.clear_override, 'agent_ready_file',
+                        group='ovn')
+        return path
+
+    def test_ready_file_is_there_while_requests_are_taken(self):
+        path = self._ready_file()
+        with open(path, 'w') as stale:
+            stale.write('1')
+        seen = []
+        self.lock.side_effect = lambda name: (
+            seen.append(os.path.exists(path)) or mock.DEFAULT)
+        exit_event = mock.MagicMock()
+        exit_event.wait.side_effect = lambda: seen.append(
+            open(path).read())
+        ovn_agent.OvnProviderAgent(exit_event)
+        self.assertEqual([False, str(os.getpid())], seen)
+        self.assertFalse(os.path.exists(path))
+
+    def test_no_ready_file_without_the_message_bus(self):
+        path = self._ready_file()
+        self.server.side_effect = Exception('no transport')
+        exit_event = mock.MagicMock()
+        exit_event.wait.side_effect = lambda: self.assertFalse(
+            os.path.exists(path))
+        ovn_agent.OvnProviderAgent(exit_event)
+        exit_event.wait.assert_called_once_with()
 
     def test_exit(self):
         mock_exit_event = mock.MagicMock()
