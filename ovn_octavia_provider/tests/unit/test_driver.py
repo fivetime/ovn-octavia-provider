@@ -1720,6 +1720,32 @@ class TestOvnProviderDriver(ovn_base.TestOvnOctaviaBase):
 
     @mock.patch.object(ovn_helper.OvnProviderHelper,
                        '_update_status_to_octavia')
+    @mock.patch.object(ovn_helper.OvnProviderHelper, 'listener_create')
+    @mock.patch.object(ovn_helper.OvnProviderHelper, 'lb_create')
+    def test_ensure_loadbalancer_lb_not_made(
+            self, mock_lb_create, mock_listener_create, mock_update_status):
+        self.mock_find_ovn_lbs_with_retry.side_effect = [
+            idlutils.RowNotFound]
+        error = {constants.LOADBALANCERS: [
+            {'id': self.loadbalancer_id,
+             constants.PROVISIONING_STATUS: constants.ERROR}]}
+        mock_lb_create.return_value = error
+        self.assertEqual(error, self.driver._ensure_loadbalancer(
+            self.ref_lb_fully_populated))
+        mock_listener_create.assert_not_called()
+        mock_update_status.assert_called_once_with(error)
+
+    def test_loadbalancer_request_info_names_the_vip_port(self):
+        self.ref_lb0.vip_port_id = 'vip-port'
+        info = self.driver._get_loadbalancer_request_info(self.ref_lb0)
+        self.assertEqual('vip-port', info[constants.VIP_PORT_ID])
+        self.ref_lb0.vip_port_id = data_models.UnsetType()
+        self.assertNotIn(constants.VIP_PORT_ID,
+                         self.driver._get_loadbalancer_request_info(
+                             self.ref_lb0))
+
+    @mock.patch.object(ovn_helper.OvnProviderHelper,
+                       '_update_status_to_octavia')
     @mock.patch.object(ovn_helper.OvnProviderHelper, 'pool_create')
     @mock.patch.object(ovn_helper.OvnProviderHelper, 'listener_create')
     @mock.patch.object(ovn_helper.OvnProviderHelper, 'lb_create')

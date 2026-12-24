@@ -127,19 +127,30 @@ class LostRequests:
             return self._helper.lb_delete({constants.ID: lb_id,
                                            'cascade': True})
         loadbalancer = self._driver.provider_loadbalancer(lb_id)
-        self._driver._ensure_loadbalancer(loadbalancer)
+        made = self._driver._ensure_loadbalancer(loadbalancer)
+        # Not made, its VIP port gone for one: an error, and not done again.
+        outcome = constants.ERROR if self._failed(made) else constants.ACTIVE
         children = self._children(tree)
         status = {constants.LOADBALANCERS: [
             {constants.ID: lb_id,
-             constants.PROVISIONING_STATUS: constants.ACTIVE}]}
+             constants.PROVISIONING_STATUS: outcome}]}
         for (kind, child_id), (provisioning, _pool) in children.items():
             if provisioning in (constants.PENDING_CREATE,
                                 constants.PENDING_UPDATE):
                 status.setdefault(kind, []).append(
                     {constants.ID: child_id,
-                     constants.PROVISIONING_STATUS: constants.ACTIVE})
-        self._delete(loadbalancer, children)
+                     constants.PROVISIONING_STATUS: outcome})
+        if outcome == constants.ACTIVE:
+            self._delete(loadbalancer, children)
         return status
+
+    @staticmethod
+    def _failed(made):
+        if not isinstance(made, dict):
+            return False
+        return any(
+            lb.get(constants.PROVISIONING_STATUS) == constants.ERROR
+            for lb in made.get(constants.LOADBALANCERS) or ())
 
     def _delete(self, loadbalancer, children):
         """Ask again for the deletions, which run after this request."""
