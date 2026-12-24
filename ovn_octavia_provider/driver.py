@@ -267,7 +267,9 @@ class OvnProviderDriver(driver_base.ProviderDriver):
                     member
                     for member in pool.members
                 ]
-                self._members_create(members)
+                # Octavia has not committed the pool yet: asked for by
+                # the pool, there is no load balancer to compare with.
+                self._members_create(members, self._vips_of(loadbalancer))
 
     @_one_message
     def loadbalancer_delete(self, loadbalancer, cascade=False):
@@ -435,17 +437,20 @@ class OvnProviderDriver(driver_base.ProviderDriver):
         lib = self._ovn_helper._octavia_driver_lib
         pool = lib.get_pool(pool_id)
         lb = lib.get_loadbalancer(pool.loadbalancer_id) if pool else None
-        if not lb:
-            return []
-        lb_vips = [lb.vip_address]
-        additional = lb.additional_vips
+        return self._vips_of(lb) if lb else []
+
+    @staticmethod
+    def _vips_of(loadbalancer):
+        lb_vips = [loadbalancer.vip_address]
+        additional = loadbalancer.additional_vips
         if additional and not isinstance(additional,
                                          o_datamodels.UnsetType):
             lb_vips.extend(vip['ip_address'] for vip in additional)
         return lb_vips
 
-    def _ip_version_differs(self, member):
-        lb_vips = self._lb_vips(member.pool_id)
+    def _ip_version_differs(self, member, lb_vips=None):
+        if lb_vips is None:
+            lb_vips = self._lb_vips(member.pool_id)
         if not lb_vips:
             return False
 
@@ -464,13 +469,18 @@ class OvnProviderDriver(driver_base.ProviderDriver):
     def member_create(self, member):
         self._members_create([member])
 
-    def _members_create(self, members):
+    def _members_create(self, members, lb_vips=None):
         request_info = []
         request_info_dvr = []
+        # Asked for once for a pool and not for each of its members.
+        vips = {}
         for member in members:
             # Validate monitoring options if present
             self._check_member_monitor_options(member)
-            if self._ip_version_differs(member):
+            if lb_vips is None and member.pool_id not in vips:
+                vips[member.pool_id] = self._lb_vips(member.pool_id)
+            if self._ip_version_differs(
+                    member, vips.get(member.pool_id, lb_vips)):
                 raise ovn_exc.IPVersionsMixingNotSupportedError()
             admin_state_up = member.admin_state_up
             subnt_id = member.subnet_id
@@ -589,6 +599,8 @@ class OvnProviderDriver(driver_base.ProviderDriver):
         pool_subnet_id = None
         pool_subnet_cidr = None
         request_info = []
+        lb_vips = self._lb_vips(pool_id) if any(
+            member.address for member in members) else []
         for member in members:
             # NOTE(froyo): in order to keep sync with Octavia DB, we raise
             # not supporting exceptions as soon as posible, considering the
@@ -598,7 +610,8 @@ class OvnProviderDriver(driver_base.ProviderDriver):
                 raise driver_exceptions.UnsupportedOptionError(
                     user_fault_string=msg,
                     operator_fault_string=msg)
-            if (member.address and self._ip_version_differs(member)):
+            if (member.address and
+                    self._ip_version_differs(member, lb_vips)):
                 raise ovn_exc.IPVersionsMixingNotSupportedError()
             # NOTE(froyo): if subnet_id not provided, lets try to get it
             # from the member pool_id

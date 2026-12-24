@@ -329,6 +329,31 @@ class TestOvnProviderDriver(ovn_base.TestOvnOctaviaBase):
         self.ref_member.address = 'fc00::1'
         self.assertTrue(self.driver._ip_version_differs(self.ref_member))
 
+    def test__ip_version_differs_given_the_vips(self):
+        with mock.patch.object(self.driver, '_lb_vips') as lb_vips:
+            self.assertTrue(self.driver._ip_version_differs(
+                self.ref_member, ['fc00::10']))
+            self.assertFalse(self.driver._ip_version_differs(
+                self.ref_member, []))
+        lb_vips.assert_not_called()
+
+    def test_members_create_asks_for_the_vips_once_for_a_pool(self):
+        with mock.patch.object(self.driver, '_lb_vips',
+                               return_value=[]) as lb_vips:
+            self.driver._members_create([self.ref_member, self.ref_member])
+        lb_vips.assert_called_once_with(self.pool_id)
+
+    def test_loadbalancer_create_compares_with_its_own_vips(self):
+        # The pool is not in Octavia yet: nothing is found by it.
+        with mock.patch.object(self.driver, '_lb_vips') as lb_vips:
+            self.driver.loadbalancer_create(self.ref_lb_fully_populated)
+            lb_vips.assert_not_called()
+            self.ref_lb_fully_populated.pools[0].members[0].address = (
+                'fc00::1')
+            self.assertRaises(ovn_exc.IPVersionsMixingNotSupportedError,
+                              self.driver.loadbalancer_create,
+                              self.ref_lb_fully_populated)
+
     def test__ip_version_differs_lb_additional_vips(self):
         self.mock_find_ovn_lb_by_pool_id = mock.patch.object(
             ovn_helper.OvnProviderHelper,
