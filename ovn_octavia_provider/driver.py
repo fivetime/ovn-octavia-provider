@@ -150,6 +150,11 @@ class OvnProviderDriver(driver_base.ProviderDriver):
                         'vip_address': loadbalancer.vip_address,
                         'vip_network_id': loadbalancer.vip_network_id,
                         'admin_state_up': admin_state_up}
+        # By its id, or another load balancer's port at an address that
+        # was given out again is taken for this one's.
+        if loadbalancer.vip_port_id and not isinstance(
+                loadbalancer.vip_port_id, o_datamodels.UnsetType):
+            request_info[constants.VIP_PORT_ID] = loadbalancer.vip_port_id
 
         if not isinstance(loadbalancer.additional_vips,
                           o_datamodels.UnsetType):
@@ -767,6 +772,11 @@ class OvnProviderDriver(driver_base.ProviderDriver):
             # TODO(froyo): By now just syncing LB, listener and pool only
             status = self._ovn_helper.lb_create(
                 self._get_loadbalancer_request_info(loadbalancer))
+            if status[constants.LOADBALANCERS][0].get(
+                    constants.PROVISIONING_STATUS) == constants.ERROR:
+                # Nothing it has can be made on a row that is not there.
+                self._ovn_helper._update_status_to_octavia(status)
+                return status
 
             if not isinstance(loadbalancer.listeners, o_datamodels.UnsetType):
                 status[constants.LISTENERS] = []
@@ -804,6 +814,7 @@ class OvnProviderDriver(driver_base.ProviderDriver):
                             status[constants.HEALTHMONITORS].append(
                                 status_hm[constants.HEALTHMONITORS][0])
             self._ovn_helper._update_status_to_octavia(status)
+            return status
         else:
             # Load Balancer found, check LB and listener/pool/member/hms
             # related

@@ -219,6 +219,21 @@ class TestLostRequests(ovn_base.TestOvnOctaviaBase):
                        'listener_delete', 'pool_delete'):
             getattr(self.driver, delete).assert_not_called()
 
+    def test_one_that_cannot_be_made_is_an_error_with_what_waited(self):
+        # Its VIP port was gone: said active, it was done with no port.
+        self._loadbalancer()
+        self._tree(constants.PENDING_CREATE, listeners=[
+            {'id': 'l1', 'provisioning_status': constants.PENDING_CREATE},
+            {'id': 'l2', 'provisioning_status': constants.PENDING_DELETE}])
+        self.driver._ensure_loadbalancer.return_value = {'loadbalancers': [
+            {'id': 'lb', 'provisioning_status': constants.ERROR}]}
+        error = constants.ERROR
+        self.assertEqual(
+            {'loadbalancers': [{'id': 'lb', 'provisioning_status': error}],
+             'listeners': [{'id': 'l1', 'provisioning_status': error}]},
+            self.lost.redo({'id': 'lb'}))
+        self.driver.listener_delete.assert_not_called()
+
     def test_what_was_being_deleted_is_asked_for_again(self):
         loadbalancer = self._loadbalancer()
         deleted = constants.PENDING_DELETE

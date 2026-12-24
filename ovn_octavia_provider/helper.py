@@ -2110,6 +2110,10 @@ class OvnProviderHelper():
                         additional_vip_port.get(constants.NETWORK_ID, None),
                         additional_vip_port.get('ip_address', None), False)
                     additional_ports.append(ad_port)
+            if port is None:
+                raise openstack.exceptions.ResourceNotFound(
+                    'No VIP port at %s' % loadbalancer.get(
+                        constants.VIP_ADDRESS))
         except Exception:
             LOG.error('Cannot get info from neutron')
             LOG.exception(ovn_const.EXCEPTION_MSG, "creation of loadbalancer")

@@ -1195,6 +1195,15 @@ class TestOvnProviderHelper(ovn_base.TestOvnOctaviaBase):
         self._test_lb_create_on_multi_protocol('TCP', "provider")
 
     @mock.patch('ovn_octavia_provider.common.clients.get_neutron_client')
+    def test_lb_create_no_vip_port(self, net_cli):
+        # Its port gone and its address not given out again.
+        net_cli.return_value.ports.return_value = []
+        status = self.helper.lb_create(self.lb)
+        self.assertEqual(status['loadbalancers'][0]['provisioning_status'],
+                         constants.ERROR)
+        self.helper.ovn_nbdb_api.db_create.assert_not_called()
+
+    @mock.patch('ovn_octavia_provider.common.clients.get_neutron_client')
     def test_lb_create_neutron_client_exception(self, net_cli):
         net_cli.return_value.ports.return_value = self.ports
         net_cli.return_value.get_subnet.side_effect = [
