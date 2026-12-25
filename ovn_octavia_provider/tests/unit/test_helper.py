@@ -1981,7 +1981,9 @@ class TestOvnProviderHelper(ovn_base.TestOvnOctaviaBase):
         self.assertEqual(
             {'listeners': [{'id': self.listener_id,
                             'provisioning_status': constants.ERROR,
-                            'operating_status': constants.ERROR}]},
+                            'operating_status': constants.ERROR}],
+             'loadbalancers': [{'id': self.listener['loadbalancer_id'],
+                                'provisioning_status': constants.ERROR}]},
             status)
 
     @mock.patch.object(ovn_helper.OvnProviderHelper, '_find_ovn_lbs')
@@ -1990,7 +1992,9 @@ class TestOvnProviderHelper(ovn_base.TestOvnOctaviaBase):
         status = self.helper.pool_create(self.pool)
         self.assertEqual(
             {'pools': [{'id': self.pool_id,
-                        'provisioning_status': constants.ERROR}]},
+                        'provisioning_status': constants.ERROR}],
+             'loadbalancers': [{'id': self.pool['loadbalancer_id'],
+                                'provisioning_status': constants.ERROR}]},
             status)
 
     def test_listener_update(self):
@@ -2688,6 +2692,22 @@ class TestOvnProviderHelper(ovn_base.TestOvnOctaviaBase):
                          constants.ACTIVE)
         self.assertEqual(status['pools'][0]['operating_status'],
                          constants.ERROR)
+
+    def test_member_create_no_load_balancer(self):
+        self.helper._find_ovn_lb_with_pool_key.side_effect = None
+        self.helper._find_ovn_lb_with_pool_key.return_value = None
+        self.helper._octavia_driver_lib.get_pool.return_value = mock.Mock(
+            loadbalancer_id=self.loadbalancer_id)
+        status = self.helper.member_create([self.member])
+        self.assertEqual(
+            {'members': [{'id': self.member_id,
+                          'provisioning_status': constants.ERROR,
+                          'operating_status': constants.NO_MONITOR}],
+             'pools': [{'id': self.pool_id,
+                        'provisioning_status': constants.ERROR}],
+             'loadbalancers': [{'id': self.loadbalancer_id,
+                                'provisioning_status': constants.ERROR}]},
+            status)
 
     def test_member_create_lb_disabled(self):
         self.helper._find_ovn_lb_with_pool_key.side_effect = [
