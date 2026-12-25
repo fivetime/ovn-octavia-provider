@@ -2629,13 +2629,16 @@ class OvnProviderHelper():
                 listener[constants.ADMIN_STATE_UP])
         except Exception:
             # No load balancer to put it on, as after a creation that
-            # failed: say so, or the listener stays in PENDING_CREATE.
+            # failed: say so, or both stay in a PENDING state.
             LOG.exception(ovn_const.EXCEPTION_MSG, "creation of listener")
             return {
                 constants.LISTENERS: [
                     {constants.ID: listener[constants.ID],
                      constants.PROVISIONING_STATUS: constants.ERROR,
-                     constants.OPERATING_STATUS: constants.ERROR}]}
+                     constants.OPERATING_STATUS: constants.ERROR}],
+                constants.LOADBALANCERS: [
+                    {constants.ID: listener[constants.LOADBALANCER_ID],
+                     constants.PROVISIONING_STATUS: constants.ERROR}]}
 
         external_ids = copy.deepcopy(ovn_lb.external_ids)
         listener_key = self._get_listener_key(
@@ -2901,6 +2904,9 @@ class OvnProviderHelper():
             return {
                 constants.POOLS: [
                     {constants.ID: pool[constants.ID],
+                     constants.PROVISIONING_STATUS: constants.ERROR}],
+                constants.LOADBALANCERS: [
+                    {constants.ID: pool[constants.LOADBALANCER_ID],
                      constants.PROVISIONING_STATUS: constants.ERROR}]}
 
         external_ids = copy.deepcopy(ovn_lb.external_ids)
@@ -3392,8 +3398,29 @@ class OvnProviderHelper():
 
         return member_info
 
+    def _members_without_lb_status(self, members):
+        """What to say of members whose load balancer is not in OVN."""
+        pool_id = members[0][constants.POOL_ID]
+        status = {
+            constants.MEMBERS: [
+                {constants.ID: member[constants.ID],
+                 constants.PROVISIONING_STATUS: constants.ERROR,
+                 constants.OPERATING_STATUS: constants.NO_MONITOR}
+                for member in members],
+            constants.POOLS: [
+                {constants.ID: pool_id,
+                 constants.PROVISIONING_STATUS: constants.ERROR}]}
+        try:
+            pool = self._octavia_driver_lib.get_pool(pool_id)
+        except Exception:
+            pool = None
+        if pool:
+            status[constants.LOADBALANCERS] = [
+                {constants.ID: pool.loadbalancer_id,
+                 constants.PROVISIONING_STATUS: constants.ERROR}]
+        return status
+
     def member_create(self, members):
-        error_creating_member = False
         member_status = []
         try:
             pool_key, ovn_lb = self._find_ovn_lb_by_pool_id(
@@ -3402,15 +3429,14 @@ class OvnProviderHelper():
             LOG.exception(ovn_const.EXCEPTION_MSG,
                           "Not able to find ovn_lb from pool_id on create "
                           "members")
-            error_creating_member = True
+            ovn_lb = None
+        if not ovn_lb:
+            # As in listener_create: none of them may stay PENDING.
+            LOG.error("No load balancer in OVN for the members of pool %s",
+                      members[0][constants.POOL_ID])
+            return self._members_without_lb_status(members)
 
         for member in members:
-            if error_creating_member:
-                member_status.append(
-                    {constants.ID: member[constants.ID],
-                     constants.PROVISIONING_STATUS: constants.ERROR,
-                     constants.OPERATING_STATUS: constants.NO_MONITOR})
-                continue
             try:
                 new_member = self._add_member(member, ovn_lb, pool_key)
             except Exception:
