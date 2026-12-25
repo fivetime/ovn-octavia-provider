@@ -2622,10 +2622,20 @@ class OvnProviderHelper():
         return additional_vips
 
     def listener_create(self, listener):
-        ovn_lb = self._get_or_create_ovn_lb(
-            listener[constants.LOADBALANCER_ID],
-            listener[constants.PROTOCOL],
-            listener[constants.ADMIN_STATE_UP])
+        try:
+            ovn_lb = self._get_or_create_ovn_lb(
+                listener[constants.LOADBALANCER_ID],
+                listener[constants.PROTOCOL],
+                listener[constants.ADMIN_STATE_UP])
+        except Exception:
+            # No load balancer to put it on, as after a creation that
+            # failed: say so, or the listener stays in PENDING_CREATE.
+            LOG.exception(ovn_const.EXCEPTION_MSG, "creation of listener")
+            return {
+                constants.LISTENERS: [
+                    {constants.ID: listener[constants.ID],
+                     constants.PROVISIONING_STATUS: constants.ERROR,
+                     constants.OPERATING_STATUS: constants.ERROR}]}
 
         external_ids = copy.deepcopy(ovn_lb.external_ids)
         listener_key = self._get_listener_key(
@@ -2879,11 +2889,19 @@ class OvnProviderHelper():
         return status
 
     def pool_create(self, pool):
-        ovn_lb = self._get_or_create_ovn_lb(
-            pool[constants.LOADBALANCER_ID],
-            pool[constants.PROTOCOL],
-            pool[constants.ADMIN_STATE_UP],
-            lb_algorithm=pool[constants.LB_ALGORITHM])
+        try:
+            ovn_lb = self._get_or_create_ovn_lb(
+                pool[constants.LOADBALANCER_ID],
+                pool[constants.PROTOCOL],
+                pool[constants.ADMIN_STATE_UP],
+                lb_algorithm=pool[constants.LB_ALGORITHM])
+        except Exception:
+            # As in listener_create.
+            LOG.exception(ovn_const.EXCEPTION_MSG, "creation of pool")
+            return {
+                constants.POOLS: [
+                    {constants.ID: pool[constants.ID],
+                     constants.PROVISIONING_STATUS: constants.ERROR}]}
 
         external_ids = copy.deepcopy(ovn_lb.external_ids)
         pool_key = self._get_pool_key(
