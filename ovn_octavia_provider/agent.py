@@ -125,8 +125,7 @@ def OvnProviderAgent(exit_event):
     LOG.info('OVN provider agent is exiting.')
     _set_ready(False)
     if request_server:
-        request_server.stop()
-        request_server.wait()
+        rpc.stop_server(request_server, helper)
     # What was taken is done before OVN is let go of: nobody else has it,
     # and Octavia would wait for it until it is given up as lost.
     if not helper.finish_requests(ovn_conf.get_agent_stop_timeout()):
