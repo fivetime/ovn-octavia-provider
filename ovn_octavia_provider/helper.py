@@ -184,6 +184,11 @@ class OvnProviderHelper():
     def shutdown(self):
         self._workers.close()
 
+    def finish_requests(self, timeout):
+        """Take no more requests and wait for those taken to be done."""
+        self._workers.close()
+        return self._workers.join(timeout)
+
     @staticmethod
     def _map_val(row, col, key):
         # If the row doesnt exist, RowNotFound is raised by the _map_val

@@ -45,6 +45,19 @@ class TestOvnProviderAgent(ovn_base.TestOvnOctaviaBase):
                  'server().wait']
         self.assertEqual(order, [name for name in names if name in order])
 
+    @mock.patch.object(ovn_agent.ovn_helper.OvnProviderHelper,
+                       'finish_requests')
+    def test_what_was_taken_is_finished_before_ovn_is_let_go(self, finish):
+        calls = mock.Mock()
+        calls.attach_mock(self.server, 'server')
+        calls.attach_mock(finish, 'finish')
+        calls.attach_mock(self.lock, 'lock')
+        ovn_agent.OvnProviderAgent(mock.MagicMock())
+        names = [call[0] for call in calls.mock_calls]
+        order = ['server().wait', 'finish', 'lock().stop']
+        self.assertEqual(order, [name for name in names if name in order])
+        finish.assert_called_once_with(ovn_conf.get_agent_stop_timeout())
+
     def test_looks_for_lost_requests_with_the_lock_of_the_events(self):
         with mock.patch.object(lost_requests, 'LostRequests') as lost:
             ovn_agent.OvnProviderAgent(mock.MagicMock())

@@ -1,0 +1,7 @@
+---
+fixes:
+  - |
+    An agent that stops now finishes the requests it has taken, for at most
+    ``[ovn] agent_stop_timeout`` seconds (45), instead of leaving them. A
+    load balancer whose request was left stayed in a PENDING state until
+    ``lost_request_timeout`` had passed.

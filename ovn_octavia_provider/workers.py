@@ -14,6 +14,7 @@
 
 import collections
 import threading
+import time
 
 from oslo_log import log as logging
 
@@ -74,6 +75,13 @@ class OrderedWorkers:
         with self._changed:
             self._closed = True
             self._changed.notify_all()
+
+    def join(self, timeout):
+        """Wait for the threads to end after close(); whether all did."""
+        end = time.monotonic() + timeout
+        for thread in self.threads:
+            thread.join(max(0, end - time.monotonic()))
+        return not any(thread.is_alive() for thread in self.threads)
 
     def _enqueue(self, key, request):
         waiting = self._waiting.get(key)

@@ -127,6 +127,11 @@ def OvnProviderAgent(exit_event):
     if request_server:
         request_server.stop()
         request_server.wait()
+    # What was taken is done before OVN is let go of: nobody else has it,
+    # and Octavia would wait for it until it is given up as lost.
+    if not helper.finish_requests(ovn_conf.get_agent_stop_timeout()):
+        LOG.warning('OVN provider agent leaves requests it had taken and '
+                    'not finished.')
     nb_handler.unwatch_events(events)
     event_lock.stop()
     sb_idl.notify_handler.unwatch_events(sb_events)
