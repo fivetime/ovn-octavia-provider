@@ -1974,6 +1974,25 @@ class TestOvnProviderHelper(ovn_base.TestOvnOctaviaBase):
         self.assertEqual(status['listeners'][0]['operating_status'],
                          constants.ERROR)
 
+    @mock.patch.object(ovn_helper.OvnProviderHelper, '_find_ovn_lbs')
+    def test_listener_create_no_load_balancer(self, find_lbs):
+        find_lbs.side_effect = idlutils.RowNotFound
+        status = self.helper.listener_create(self.listener)
+        self.assertEqual(
+            {'listeners': [{'id': self.listener_id,
+                            'provisioning_status': constants.ERROR,
+                            'operating_status': constants.ERROR}]},
+            status)
+
+    @mock.patch.object(ovn_helper.OvnProviderHelper, '_find_ovn_lbs')
+    def test_pool_create_no_load_balancer(self, find_lbs):
+        find_lbs.side_effect = idlutils.RowNotFound
+        status = self.helper.pool_create(self.pool)
+        self.assertEqual(
+            {'pools': [{'id': self.pool_id,
+                        'provisioning_status': constants.ERROR}]},
+            status)
+
     def test_listener_update(self):
         status = self.helper.listener_update(self.listener)
         self.assertEqual(status['loadbalancers'][0]['provisioning_status'],
