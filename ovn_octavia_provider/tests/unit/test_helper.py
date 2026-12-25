@@ -10447,6 +10447,36 @@ class TestHmPortAge(ovn_base.TestOvnOctaviaBase):
         self.assertEqual(2, self.timer.call_count)
 
 
+class TestReadSubnet(ovn_base.TestOvnOctaviaBase):
+
+    def setUp(self):
+        super().setUp()
+        ovn_conf.register_opts()
+        self.helper = ovn_helper.OvnProviderHelper()
+        self.addCleanup(self.helper.shutdown)
+        self.neutron = mock.Mock()
+
+    def test_a_subnet_is_read_once_in_a_while(self):
+        first = self.helper._read_subnet(self.neutron, 'subnet')
+        self.assertIs(first, self.helper._read_subnet(self.neutron, 'subnet'))
+        self.neutron.get_subnet.assert_called_once_with('subnet')
+        self.helper._read_subnet(self.neutron, 'other')
+        self.assertEqual(2, self.neutron.get_subnet.call_count)
+        subnet, when = self.helper._subnets['subnet']
+        self.helper._subnets['subnet'] = (
+            subnet, when - ovn_const.SUBNET_CACHE_SECONDS)
+        self.helper._read_subnet(self.neutron, 'subnet')
+        self.assertEqual(3, self.neutron.get_subnet.call_count)
+
+    def test_a_subnet_not_found_is_not_kept(self):
+        self.neutron.get_subnet.side_effect = (
+            openstack.exceptions.ResourceNotFound)
+        for _ in range(2):
+            self.assertRaises(openstack.exceptions.ResourceNotFound,
+                              self.helper._read_subnet, self.neutron, 'gone')
+        self.assertEqual(2, self.neutron.get_subnet.call_count)
+
+
 class TestFindLrsOfLs(ovn_base.TestOvnOctaviaBase):
 
     def setUp(self):

@@ -16,6 +16,7 @@ import atexit
 import copy
 import re
 import threading
+import time
 import types
 
 import netaddr
@@ -98,6 +99,9 @@ class OvnProviderHelper():
         # The switches of the VIP ports the copy of OVN does not have, which
         # are those a user made.
         self._vip_port_switches = {}
+        # Subnets by id with when they were read, see _read_subnet.
+        self._subnets = {}
+        self._subnets_lock = threading.Lock()
         self._octavia_driver_lib = o_driver_lib.DriverLibrary()
         ovsdb_monitor.check_and_set_ssl_files('OVN_Northbound')
         self._init_lb_actions()
@@ -118,6 +122,25 @@ class OvnProviderHelper():
         atexit.register(self.ovn_nbdb_api.ovsdb_connection.stop)
 
         self._workers.start()
+
+    def _read_subnet(self, neutron_client, subnet_id):
+        """A subnet for its network and CIDR, which cannot change.
+
+        Every member asked Neutron twice for its subnet, and the members of
+        a pool mostly share one. A subnet that is gone is found out by the
+        switch of its network being gone.
+        """
+        now = time.monotonic()
+        with self._subnets_lock:
+            known = self._subnets.get(subnet_id)
+        if known and now - known[1] < ovn_const.SUBNET_CACHE_SECONDS:
+            return known[0]
+        subnet = neutron_client.get_subnet(subnet_id)
+        with self._subnets_lock:
+            if len(self._subnets) >= ovn_const.SUBNET_CACHE_SIZE:
+                self._subnets.clear()
+            self._subnets[subnet_id] = (subnet, now)
+        return subnet
 
     def _init_lb_actions(self):
         self._lb_request_func_maps = {
@@ -1552,7 +1575,7 @@ class OvnProviderHelper():
             if not neutron_client:
                 return []
             try:
-                subnet = neutron_client.get_subnet(subnet_id)
+                subnet = self._read_subnet(neutron_client, subnet_id)
                 ls_name = utils.ovn_name(subnet.network_id)
             except openstack.exceptions.ResourceNotFound:
                 LOG.warning('Subnet %s not found while trying to '
@@ -3330,7 +3353,7 @@ class OvnProviderHelper():
         neutron_client = clients.get_neutron_client()
         ovn_lrs = []
         try:
-            subnet = neutron_client.get_subnet(subnet_id)
+            subnet = self._read_subnet(neutron_client, subnet_id)
             ls_name = utils.ovn_name(subnet.network_id)
             ovn_ls = self.ovn_nbdb_api.ls_get(ls_name).execute(
                 check_error=True)
