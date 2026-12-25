@@ -142,6 +142,14 @@ ovn_opts = [
                       'request for, before the agent holding the event lock '
                       'does it from what Octavia has: the message was lost. '
                       '0 leaves such a load balancer waiting.')),
+    cfg.IntOpt('agent_stop_timeout',
+               default=45,
+               min=0,
+               help=_('The seconds an agent that stops goes on with the '
+                      'requests it has taken before it leaves the rest, '
+                      'which wait for lost_request_timeout. Keep it under '
+                      '[driver_agent] provider_agent_shutdown_timeout, '
+                      'after which the agent is killed.')),
     cfg.StrOpt('agent_ready_file',
                help=_('A file the agent writes its process ID to once it '
                       'takes the requests of the API, and removes when it '
@@ -322,6 +330,10 @@ def get_requests_through_agent():
 
 def get_lost_request_timeout():
     return cfg.CONF.ovn.lost_request_timeout
+
+
+def get_agent_stop_timeout():
+    return cfg.CONF.ovn.agent_stop_timeout
 
 
 def get_agent_ready_file():

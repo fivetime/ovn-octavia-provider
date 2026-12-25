@@ -153,6 +153,23 @@ class TestOrderedWorkers(base.BaseTestCase):
         self._finish(pool)
         self.assertEqual([1], done)
 
+    def test_join_waits_for_what_was_taken(self):
+        release = threading.Event()
+        done = []
+
+        def handle(request):
+            release.wait(TIMEOUT)
+            done.append(request)
+
+        pool = self._workers(handle, count=2)
+        for request in range(6):
+            pool.submit(request % 3, request)
+        pool.close()
+        self.assertFalse(pool.join(0.2))
+        release.set()
+        self.assertTrue(pool.join(TIMEOUT))
+        self.assertEqual(list(range(6)), sorted(done))
+
     def test_many_at_random(self):
         rand = random.Random(1)
         lock = threading.Lock()
