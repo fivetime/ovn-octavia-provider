@@ -117,3 +117,41 @@ def start_server(helper):
         [RequestEndpoint(helper)], executor='threading')
     server.start()
     return server
+
+
+def _left_behind(server):
+    """The messages the server acknowledged and handed to nobody.
+
+    A server that stops goes on being sent messages until its connection
+    closes, and closing it reads and acknowledges what had come by then,
+    after the thread that hands messages over has ended. They are kept in
+    the listener of the driver, which has no other way to them.
+    """
+    listener = getattr(getattr(server, 'listener', None),
+                       '_poll_style_listener', None)
+    incoming = getattr(listener, 'incoming', None)
+    left = []
+    while isinstance(incoming, list) and incoming:
+        left.append(incoming.pop(0))
+    return left
+
+
+def stop_server(server, helper):
+    """Stop taking requests, and take those the stop would have lost."""
+    server.stop()
+    server.wait()
+    endpoint = RequestEndpoint(helper)
+    taken = 0
+    for message in _left_behind(server):
+        try:
+            content = message.message
+            if content.get('method') != 'handle':
+                continue
+            endpoint.handle(message.ctxt, **content['args'])
+            taken += 1
+        except Exception:
+            LOG.exception('Could not take a request the message bus had '
+                          'acknowledged while it stopped')
+    if taken:
+        LOG.warning('Took %d requests the message bus had acknowledged '
+                    'while it stopped', taken)

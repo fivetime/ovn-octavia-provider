@@ -75,6 +75,27 @@ class TestRequests(ovn_base.TestOvnOctaviaBase):
         self.helper.add_request.assert_not_called()
         self.helper.fail_pool.assert_called_once_with('p')
 
+    def test_stop_takes_what_was_acknowledged_and_not_handed_over(self):
+        request = {'type': 'lb_create', 'info': {'id': 'lb'}}
+        left = [mock.Mock(ctxt={}, message={'method': 'handle',
+                                            'args': {'requests': [request]}}),
+                mock.Mock(ctxt={}, message={'method': 'other', 'args': {}})]
+        server = mock.Mock()
+        server.listener._poll_style_listener.incoming = left
+        calls = mock.Mock()
+        calls.attach_mock(server.wait, 'wait')
+        calls.attach_mock(self.helper.add_request, 'add')
+        rpc.stop_server(server, self.helper)
+        self.assertEqual([mock.call.wait(), mock.call.add(request)],
+                         calls.mock_calls)
+        self.assertEqual([], left)
+
+    def test_stop_of_a_server_that_keeps_nothing(self):
+        server = mock.Mock(listener=None)
+        rpc.stop_server(server, self.helper)
+        server.wait.assert_called_once_with()
+        self.helper.add_request.assert_not_called()
+
     def test_every_agent_takes_them_under_one_name(self):
         with mock.patch.object(rpc.messaging, 'get_rpc_server') as server, \
                 mock.patch.object(rpc.messaging, 'get_rpc_transport'):
