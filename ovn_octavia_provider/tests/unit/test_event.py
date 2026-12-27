@@ -46,3 +46,25 @@ class TestLoadBalancerMemberStatusEvent(ovn_base.TestOvnOctaviaBase):
         self.event.run(self.event.ROW_UPDATE, row, mock.Mock())
         self.driver.lb_member_status_handler.assert_called_once_with(
             row, self.sb_api)
+
+
+class TestLoadBalancerVipFipEvent(ovn_base.TestOvnOctaviaBase):
+
+    def setUp(self):
+        super().setUp()
+        self.driver = mock.Mock()
+        self.event = ovn_event.LoadBalancerVipFipEvent(self.driver)
+
+    def test_match(self):
+        row = mock.Mock(external_ids={'neutron:vip_port_id': 'port'})
+        self.assertTrue(self.event.match_fn(self.event.ROW_CREATE, row, None))
+        # Load balancers of others, such as those of Kubernetes, have none.
+        row.external_ids = {'octavia:owner': 'other'}
+        self.assertFalse(self.event.match_fn(self.event.ROW_CREATE, row, None))
+        # Later a change of the port tells.
+        self.assertEqual((self.event.ROW_CREATE,), self.event.events)
+
+    def test_run(self):
+        row = mock.Mock()
+        self.event.run(self.event.ROW_CREATE, row, None)
+        self.driver.lb_vip_fip_handler.assert_called_once_with(row)

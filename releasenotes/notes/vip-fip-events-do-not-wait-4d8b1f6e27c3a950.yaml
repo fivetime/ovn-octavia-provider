@@ -1,0 +1,11 @@
+---
+fixes:
+  - |
+    A floating IP associated to the VIP port of a load balancer of another
+    provider no longer keeps the events of the OVN provider waiting. Those
+    ports have the same names, and each one held back all the events behind
+    it for up to 15 seconds.
+  - |
+    A floating IP associated while the load balancer is being created, or
+    while no agent is running, is now added to the load balancer as soon as
+    the agent sees it.

@@ -580,7 +580,8 @@ class OvnProviderHelper():
         if row._table.name == 'Logical_Router_Port':
             return self._lrp_settled(row)
         if row._table.name == 'Load_Balancer':
-            return self._members_have_status(row)
+            return (self._members_have_status(row) and
+                    not self._missing_vip_fips(row))
         return False
 
     def _members_have_status(self, ovn_lb):
@@ -827,31 +828,95 @@ class OvnProviderHelper():
             additional_vip = True
         else:
             lb_id = port_name[len(ovn_const.LB_VIP_PORT_PREFIX):]
+        # NOTE: An event must not wait here, all the others are behind it. The
+        # load balancer may not be there yet, lb_vip_fip_handler() is then
+        # called when it is. It may as well never be: the ports of other
+        # providers have the same names.
+        find_lbs = (self._find_ovn_lbs_with_retry
+                    if action == ovn_const.REQ_INFO_ACTION_SYNC
+                    else self._find_ovn_lbs)
         try:
-            ovn_lbs = self._find_ovn_lbs_with_retry(lb_id)
+            ovn_lbs = find_lbs(lb_id)
         except idlutils.RowNotFound:
             LOG.debug("Loadbalancer %s not found!", lb_id)
             return
 
         # Loop over all defined LBs with given ID, because it is possible
         # than there is more than one (for more than 1 L4 protocol).
-        neutron_client = clients.get_neutron_client()
-
         for lb in ovn_lbs:
-            port = neutron_client.get_port(vip_lp.name)
             request_info = {'ovn_lb': lb,
                             'vip_fip': fip,
-                            'vip_related': [],
+                            'vip_related': self._lsp_addresses(vip_lp),
                             'additional_vip_fip': additional_vip,
                             'action': action}
-            if port:
-                request_info['vip_related'] = [
-                    ip['ip_address'] for ip in port.fixed_ips]
             if action != ovn_const.REQ_INFO_ACTION_SYNC:
                 self.add_request({'type': ovn_const.REQ_TYPE_HANDLE_VIP_FIP,
                                   'info': request_info})
             else:
                 self.handle_vip_fip(request_info)
+
+    @staticmethod
+    def _lsp_addresses(lsp):
+        cidrs = lsp.external_ids.get(ovn_const.OVN_PORT_CIDR_EXT_ID_KEY, '')
+        return [cidr.split('/')[0] for cidr in cidrs.split()]
+
+    def _missing_vip_fips(self, ovn_lb):
+        """The floating IPs of the VIP ports the load balancer is without.
+
+        :returns: a list of (port, floating IP, whether of an additional VIP)
+        """
+        ids = ovn_lb.external_ids
+        missing = []
+        for port_key, fip_key, additional in (
+                (ovn_const.LB_EXT_IDS_VIP_PORT_ID_KEY,
+                 ovn_const.LB_EXT_IDS_VIP_FIP_KEY, False),
+                (ovn_const.LB_EXT_IDS_ADDIT_VIP_PORT_ID_KEY,
+                 ovn_const.LB_EXT_IDS_ADDIT_VIP_FIP_KEY, True)):
+            known = (ids.get(fip_key) or '').split(',')
+            for port_id in filter(None, (ids.get(port_key) or '').split(',')):
+                try:
+                    port = self.ovn_nbdb_api.lookup(
+                        'Logical_Switch_Port', port_id)
+                except idlutils.RowNotFound:
+                    continue
+                # LogicalSwitchPortUpdateEvent is for these only, no other
+                # would ever have its floating IP taken away again.
+                if not port.external_ids.get(
+                        ovn_const.OVN_PORT_NAME_EXT_ID_KEY, '').startswith(
+                            ovn_const.LB_VIP_PORT_PREFIX):
+                    continue
+                fip = port.external_ids.get(ovn_const.OVN_PORT_FIP_EXT_ID_KEY)
+                if fip and fip not in known:
+                    missing.append((port, fip, additional))
+        return missing
+
+    def lb_vip_fip_handler(self, ovn_lb):
+        """Give a new load balancer the floating IPs its VIPs already have.
+
+        One associated before the load balancer was in OVN, or while no agent
+        was there to see it, has had its event.
+        """
+        missing = self._missing_vip_fips(ovn_lb)
+        if not missing:
+            return
+        # The row of the event is a copy from when it happened.
+        try:
+            lbs = self._find_ovn_lbs(ovn_lb.name)
+        except idlutils.RowNotFound:
+            return
+        for lb in lbs:
+            if lb.uuid != ovn_lb.uuid:
+                continue
+            for port, fip, additional in missing:
+                LOG.info('Floating IP %s was associated before load balancer '
+                         '%s could get it, adding it now', fip, lb.name)
+                self.add_request({
+                    'type': ovn_const.REQ_TYPE_HANDLE_VIP_FIP,
+                    'info': {'ovn_lb': lb,
+                             'vip_fip': fip,
+                             'vip_related': self._lsp_addresses(port),
+                             'additional_vip_fip': additional,
+                             'action': ovn_const.REQ_INFO_ACTION_ASSOCIATE}})
 
     def _find_lb_in_ls(self, network):
         """Find LB associated to a Network using Network information
@@ -3826,7 +3891,8 @@ class OvnProviderHelper():
                     ovn_const.LB_EXT_IDS_ADDIT_VIP_FIP_KEY, [])
                 if existing_addi_vip_fip:
                     existing_addi_vip_fip = existing_addi_vip_fip.split(',')
-                existing_addi_vip_fip.append(fip_info['vip_fip'])
+                if fip_info['vip_fip'] not in existing_addi_vip_fip:
+                    existing_addi_vip_fip.append(fip_info['vip_fip'])
                 external_ids[ovn_const.LB_EXT_IDS_ADDIT_VIP_FIP_KEY] = (
                     ','.join(existing_addi_vip_fip))
                 vip_fip_info = {
@@ -3859,6 +3925,9 @@ class OvnProviderHelper():
                             'external_ids', vip_fip_info)))
 
             if need_hc_set:
+                # The same floating IP may be told of twice.
+                existing = {(self._get_vip_lbhc(lb_hc), lb_hc.vip)
+                            for lb_hc in ovn_lb.health_check}
                 for lb_hc in ovn_lb.health_check:
                     if self._get_vip_lbhc(lb_hc) in fip_info['vip_related']:
                         vip = fip_info['vip_fip']
@@ -3869,6 +3938,8 @@ class OvnProviderHelper():
                             vip += ':' + port
                         else:
                             vip = ''
+                        if (fip_info['vip_fip'], vip) in existing:
+                            continue
                         kwargs = {
                             'vip': vip,
                             'options': lb_hc.options,

@@ -878,11 +878,8 @@ class TestOvnProviderDriver(ovn_base.TestOvnOctaviaBase):
     def test_fip_sync(self, net_cli):
         net_cli.return_value.ips.return_value = [
             mock.Mock(floating_ip_address=self.fake_fip)]
-        fake_port = fakes.FakePort.create_one_port()
-
-        fake_port['fixed_ips'][0]['ip_address'] = self.fake_vip
-
-        net_cli.return_value.get_port.return_value = fake_port
+        self.lsp.external_ids[ovn_const.OVN_PORT_CIDR_EXT_ID_KEY] = (
+            f'{self.fake_vip}/24')
         self.ref_lb_fully_sync_populated.vip_port_id = 'foo'
 
         with mock.patch.object(ovn_helper.OvnProviderHelper,
@@ -913,11 +910,9 @@ class TestOvnProviderDriver(ovn_base.TestOvnOctaviaBase):
     def test_fip_sync_addi(self, net_cli):
         net_cli.return_value.ips.return_value = [
             mock.Mock(floating_ip_address=self.fake_fip)]
-        fake_port = fakes.FakePort.create_one_port()
         self.mock_get_lsp.return_value = self.lsp_addi
-        fake_port['fixed_ips'][0]['ip_address'] = self.fake_vip
-
-        net_cli.return_value.get_port.return_value = fake_port
+        self.lsp_addi.external_ids[ovn_const.OVN_PORT_CIDR_EXT_ID_KEY] = (
+            f'{self.fake_vip}/24')
         self.ref_lb_fully_sync_populated.vip_port_id = 'foo'
 
         with mock.patch.object(ovn_helper.OvnProviderHelper,

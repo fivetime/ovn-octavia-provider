@@ -129,6 +129,6 @@ class TestOvnProviderAgent(ovn_base.TestOvnOctaviaBase):
         for load in ('load_sb', 'load_nb'):
             self.assertLess(names.index('nb.hold'), names.index(load))
             self.assertLess(names.index(load), names.index('sb.release'))
-        (_lrp, _lsp, member_status), = (
+        (_lrp, _lsp, _vip_fip, member_status), = (
             nb.notify_handler.watch_events.call_args.args)
         self.assertIs(sb.start.return_value, member_status.sb_api)
