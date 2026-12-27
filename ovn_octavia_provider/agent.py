@@ -87,6 +87,7 @@ def OvnProviderAgent(exit_event):
                                                             sb_api=None)
     events = [ovn_event.LogicalRouterPortEvent(helper),
               ovn_event.LogicalSwitchPortUpdateEvent(helper),
+              ovn_event.LoadBalancerVipFipEvent(helper),
               member_status]
     nb_handler.watch_events(events)
     nb_handler.hold()

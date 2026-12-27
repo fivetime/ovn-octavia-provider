@@ -76,6 +76,30 @@ class LogicalSwitchPortUpdateEvent(row_event.RowEvent):
             self.driver.vip_port_update_handler(row, fip, action)
 
 
+class LoadBalancerVipFipEvent(row_event.RowEvent):
+    """Look for the floating IPs associated before a load balancer came.
+
+    From then on LogicalSwitchPortUpdateEvent tells of them.
+    """
+
+    def __init__(self, driver):
+        table = 'Load_Balancer'
+        events = (self.ROW_CREATE,)
+        super().__init__(events, table, None)
+        self.event_name = 'LoadBalancerVipFipEvent'
+        self.driver = driver
+
+    def match_fn(self, event, row, old):
+        return ovn_const.LB_EXT_IDS_VIP_PORT_ID_KEY in row.external_ids
+
+    def run(self, event, row, old):
+        LOG.debug('LoadBalancerVipFipEvent logged, '
+                  '%(event)s, %(row)s',
+                  {'event': event,
+                   'row': row})
+        self.driver.lb_vip_fip_handler(row)
+
+
 class LoadBalancerMemberStatusEvent(row_event.RowEvent):
     """Replay the health check status members joined already given.
 

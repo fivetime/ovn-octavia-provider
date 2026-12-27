@@ -4717,13 +4717,12 @@ class TestOvnProviderHelper(ovn_base.TestOvnOctaviaBase):
                                                                  net_cli):
         self.switch_port_event = ovn_event.LogicalSwitchPortUpdateEvent(
             self.helper)
-        fake_port = fakes.FakePort.create_one_port()
-        net_cli.return_value.get_port.return_value = fake_port
         port_name = '%s%s' % (ovn_const.LB_VIP_PORT_PREFIX, 'foo')
         fip = '10.0.0.1'
         attrs = {
             'external_ids':
             {ovn_const.OVN_PORT_NAME_EXT_ID_KEY: port_name,
+             ovn_const.OVN_PORT_CIDR_EXT_ID_KEY: '192.0.2.7/24',
              ovn_const.OVN_PORT_FIP_EXT_ID_KEY: fip}}
         row = fakes.FakeOvsdbRow.create_one_ovsdb_row(
             attrs=attrs)
@@ -4736,7 +4735,7 @@ class TestOvnProviderHelper(ovn_base.TestOvnOctaviaBase):
         expected_call = {
             'info':
                 {'action': 'associate',
-                 'vip_related': [fake_port.fixed_ips[0]['ip_address']],
+                 'vip_related': ['192.0.2.7'],
                  'additional_vip_fip': False,
                  'vip_fip': fip,
                  'ovn_lb': self.ovn_lb},
@@ -4757,13 +4756,12 @@ class TestOvnProviderHelper(ovn_base.TestOvnOctaviaBase):
     def test_logical_switch_port_update_event_disassociate(self, net_cli):
         self.switch_port_event = ovn_event.LogicalSwitchPortUpdateEvent(
             self.helper)
-        fake_port = fakes.FakePort.create_one_port()
-        net_cli.return_value.get_port.return_value = fake_port
 
         port_name = '%s%s' % (ovn_const.LB_VIP_PORT_PREFIX, 'foo')
         fip = '172.24.4.4'
         attrs = {'external_ids':
-                 {ovn_const.OVN_PORT_NAME_EXT_ID_KEY: port_name}}
+                 {ovn_const.OVN_PORT_NAME_EXT_ID_KEY: port_name,
+                  ovn_const.OVN_PORT_CIDR_EXT_ID_KEY: '192.0.2.7/24'}}
         row = fakes.FakeOvsdbRow.create_one_ovsdb_row(
             attrs=attrs)
         attrs_old = {'external_ids':
@@ -4777,7 +4775,7 @@ class TestOvnProviderHelper(ovn_base.TestOvnOctaviaBase):
                 {'action': 'disassociate',
                  'vip_fip': fip,
                  'additional_vip_fip': False,
-                 'vip_related': [fake_port.fixed_ips[0]['ip_address']],
+                 'vip_related': ['192.0.2.7'],
                  'ovn_lb': self.ovn_lb},
             'type': 'handle_vip_fip'}
         self.mock_add_request.assert_called_once_with(expected_call)
@@ -4789,6 +4787,7 @@ class TestOvnProviderHelper(ovn_base.TestOvnOctaviaBase):
         fip = '172.24.4.4'
         attrs = {'external_ids':
                  {ovn_const.OVN_PORT_NAME_EXT_ID_KEY: port_name,
+                  ovn_const.OVN_PORT_CIDR_EXT_ID_KEY: '192.0.2.7/24',
                   ovn_const.OVN_PORT_FIP_EXT_ID_KEY: fip}}
         row = fakes.FakeOvsdbRow.create_one_ovsdb_row(
             attrs=attrs)
@@ -4840,7 +4839,8 @@ class TestOvnProviderHelper(ovn_base.TestOvnOctaviaBase):
             self.helper)
         port_name = '%s%s' % (ovn_const.LB_VIP_PORT_PREFIX, 'foo')
         attrs = {'external_ids':
-                 {ovn_const.OVN_PORT_NAME_EXT_ID_KEY: port_name}}
+                 {ovn_const.OVN_PORT_NAME_EXT_ID_KEY: port_name,
+                  ovn_const.OVN_PORT_CIDR_EXT_ID_KEY: '192.0.2.7/24'}}
         row = fakes.FakeOvsdbRow.create_one_ovsdb_row(
             attrs=attrs)
         attrs_old = {'external_ids':
@@ -4849,18 +4849,18 @@ class TestOvnProviderHelper(ovn_base.TestOvnOctaviaBase):
         old = fakes.FakeOvsdbRow.create_one_ovsdb_row(
             attrs=attrs_old)
         self.switch_port_event.run(mock.ANY, row, old)
+        # Once: waiting here keeps the events of all others waiting.
+        lb.assert_called_once_with('foo')
         self.mock_add_request.assert_not_called()
 
     @mock.patch('ovn_octavia_provider.helper.OvnProviderHelper.'
                 '_find_ovn_lbs')
     @mock.patch('ovn_octavia_provider.common.clients.get_neutron_client')
-    def test_vip_port_update_handler_no_port(self, net_cli, lb):
+    def test_vip_port_update_handler_no_addresses(self, net_cli, lb):
         lb1 = mock.MagicMock()
         lb.return_value = [lb1]
         self.switch_port_event = ovn_event.LogicalSwitchPortUpdateEvent(
             self.helper)
-
-        net_cli.return_value.get_port.return_value = None
 
         port_name = '%s%s' % (ovn_const.LB_VIP_PORT_PREFIX, 'foo')
         attrs = {'external_ids':
@@ -4928,7 +4928,7 @@ class TestOvnProviderHelper(ovn_base.TestOvnOctaviaBase):
             self.router)
 
     @mock.patch('ovn_octavia_provider.helper.OvnProviderHelper.'
-                '_find_ovn_lbs_with_retry')
+                '_find_ovn_lbs')
     @mock.patch('ovn_octavia_provider.common.clients.get_neutron_client')
     def test_vip_port_update_handler_multiple_lbs(self, net_cli, lb):
         lb1 = mock.MagicMock()
@@ -4937,12 +4937,10 @@ class TestOvnProviderHelper(ovn_base.TestOvnOctaviaBase):
         self.switch_port_event = ovn_event.LogicalSwitchPortUpdateEvent(
             self.helper)
 
-        fake_port = fakes.FakePort.create_one_port()
-        net_cli.return_value.get_port.return_value = fake_port
-
         port_name = '%s%s' % (ovn_const.LB_VIP_PORT_PREFIX, 'foo')
         attrs = {'external_ids':
-                 {ovn_const.OVN_PORT_NAME_EXT_ID_KEY: port_name}}
+                 {ovn_const.OVN_PORT_NAME_EXT_ID_KEY: port_name,
+                  ovn_const.OVN_PORT_CIDR_EXT_ID_KEY: '192.0.2.7/24'}}
         row = fakes.FakeOvsdbRow.create_one_ovsdb_row(
             attrs=attrs)
         attrs_old = {'external_ids':
@@ -4957,7 +4955,7 @@ class TestOvnProviderHelper(ovn_base.TestOvnOctaviaBase):
                     'info':
                         {'action': ovn_const.REQ_INFO_ACTION_DISASSOCIATE,
                          'vip_fip': '172.24.4.40',
-                         'vip_related': [fake_port.fixed_ips[0]['ip_address']],
+                         'vip_related': ['192.0.2.7'],
                          'additional_vip_fip': False,
                          'ovn_lb': lb}}
 
@@ -4974,14 +4972,12 @@ class TestOvnProviderHelper(ovn_base.TestOvnOctaviaBase):
         lb.return_value = [lb1]
         fip = '10.0.0.123'
 
-        fake_port = fakes.FakePort.create_one_port()
-        net_cli.return_value.get_port.return_value = fake_port
-
         self.switch_port_event = ovn_event.LogicalSwitchPortUpdateEvent(
             self.helper)
         port_name = '%s%s' % (ovn_const.LB_VIP_ADDIT_PORT_PREFIX, '1-foo')
         attrs = {'external_ids':
-                 {ovn_const.OVN_PORT_NAME_EXT_ID_KEY: port_name}}
+                 {ovn_const.OVN_PORT_NAME_EXT_ID_KEY: port_name,
+                  ovn_const.OVN_PORT_CIDR_EXT_ID_KEY: '192.0.2.7/24'}}
         row = fakes.FakeOvsdbRow.create_one_ovsdb_row(
             attrs=attrs)
         attrs_old = {'external_ids':
@@ -4996,7 +4992,7 @@ class TestOvnProviderHelper(ovn_base.TestOvnOctaviaBase):
             'info': {
                 'action': ovn_const.REQ_INFO_ACTION_DISASSOCIATE,
                 'vip_fip': fip,
-                'vip_related': [fake_port.fixed_ips[0]['ip_address']],
+                'vip_related': ['192.0.2.7'],
                 'additional_vip_fip': True,
                 'ovn_lb': lb1}}
 
@@ -5010,14 +5006,12 @@ class TestOvnProviderHelper(ovn_base.TestOvnOctaviaBase):
         lb1 = mock.MagicMock()
         lb.return_value = [lb1]
 
-        fake_port = fakes.FakePort.create_one_port()
-        net_cli.return_value.get_port.return_value = fake_port
-
         self.switch_port_event = ovn_event.LogicalSwitchPortUpdateEvent(
             self.helper)
         port_name = '%s%s' % (ovn_const.LB_VIP_ADDIT_PORT_PREFIX, '1-foo')
         attrs = {'external_ids':
                  {ovn_const.OVN_PORT_NAME_EXT_ID_KEY: port_name,
+                  ovn_const.OVN_PORT_CIDR_EXT_ID_KEY: '192.0.2.7/24',
                   ovn_const.OVN_PORT_FIP_EXT_ID_KEY: '10.0.0.99'}}
         row = fakes.FakeOvsdbRow.create_one_ovsdb_row(
             attrs=attrs)
@@ -5032,7 +5026,7 @@ class TestOvnProviderHelper(ovn_base.TestOvnOctaviaBase):
             'info': {
                 'action': ovn_const.REQ_INFO_ACTION_ASSOCIATE,
                 'vip_fip': '10.0.0.99',
-                'vip_related': [fake_port.fixed_ips[0]['ip_address']],
+                'vip_related': ['192.0.2.7'],
                 'additional_vip_fip': True,
                 'ovn_lb': lb1}}
 
@@ -5052,6 +5046,121 @@ class TestOvnProviderHelper(ovn_base.TestOvnOctaviaBase):
         self.mock_add_request.reset()
         self.mock_add_request.assert_has_calls([
             mock.call(expected)])
+
+    @mock.patch('ovn_octavia_provider.helper.OvnProviderHelper.'
+                '_find_ovn_lbs_with_retry')
+    def test_vip_port_update_handler_sync_waits_for_the_lb(self, lb):
+        port = mock.Mock(external_ids={
+            ovn_const.OVN_PORT_NAME_EXT_ID_KEY:
+                ovn_const.LB_VIP_PORT_PREFIX + 'foo'})
+        lb.side_effect = idlutils.RowNotFound
+        self.helper.vip_port_update_handler(
+            port, '10.0.0.1', ovn_const.REQ_INFO_ACTION_SYNC)
+        lb.assert_called_once_with('foo')
+
+    def _new_lb(self, port_fips, **external_ids):
+        """A new load balancer whose VIP ports have these floating IPs."""
+        def lookup(table, name, **kwargs):
+            if table != 'Logical_Switch_Port' or name not in port_fips:
+                raise idlutils.RowNotFound(table=table, col='name', match=name)
+            prefix, fip = port_fips[name]
+            ids = {ovn_const.OVN_PORT_NAME_EXT_ID_KEY: prefix + 'foo',
+                   ovn_const.OVN_PORT_CIDR_EXT_ID_KEY: '192.0.2.7/24'}
+            if fip:
+                ids[ovn_const.OVN_PORT_FIP_EXT_ID_KEY] = fip
+            return mock.Mock(external_ids=ids)
+
+        self.helper.ovn_nbdb_api.lookup.side_effect = lookup
+        event_row = mock.Mock(uuid='u1', external_ids={
+            ovn_const.LB_EXT_IDS_VIP_PORT_ID_KEY: 'vip', **external_ids})
+        event_row.name = 'foo'
+        live = mock.Mock(uuid='u1')
+        find = mock.patch.object(self.helper, '_find_ovn_lbs',
+                                 return_value=[mock.Mock(uuid='u2'), live])
+        find.start()
+        self.addCleanup(find.stop)
+        return event_row, live
+
+    def _associate(self, ovn_lb, fip, additional=False):
+        return mock.call({
+            'type': ovn_const.REQ_TYPE_HANDLE_VIP_FIP,
+            'info': {'ovn_lb': ovn_lb,
+                     'vip_fip': fip,
+                     'vip_related': ['192.0.2.7'],
+                     'additional_vip_fip': additional,
+                     'action': ovn_const.REQ_INFO_ACTION_ASSOCIATE}})
+
+    def test_lb_vip_fip_handler_fip_came_first(self):
+        row, live = self._new_lb(
+            {'vip': (ovn_const.LB_VIP_PORT_PREFIX, '10.0.0.1')})
+        self.helper.lb_vip_fip_handler(row)
+        # The row of the event is a copy that gets old, so not that one.
+        self.assertEqual([self._associate(live, '10.0.0.1')],
+                         self.mock_add_request.mock_calls)
+
+    def test_lb_vip_fip_handler_nothing_missing(self):
+        port = ovn_const.LB_VIP_PORT_PREFIX
+        for fips, ids in (
+                ({'vip': (port, None)}, {}),
+                ({'vip': (port, '10.0.0.1')},
+                 {ovn_const.LB_EXT_IDS_VIP_FIP_KEY: '10.0.0.1'}),
+                # A port of the user: no event tells when its FIP goes.
+                ({'vip': ('mine-', '10.0.0.1')}, {}),
+                ({}, {})):
+            row, _live = self._new_lb(fips, **ids)
+            self.helper.lb_vip_fip_handler(row)
+        self.mock_add_request.assert_not_called()
+
+    def test_lb_vip_fip_handler_additional_vips(self):
+        port = ovn_const.LB_VIP_ADDIT_PORT_PREFIX
+        row, live = self._new_lb(
+            {'a': (port, '10.0.0.1'), 'b': (port, '10.0.0.2')},
+            **{ovn_const.LB_EXT_IDS_ADDIT_VIP_PORT_ID_KEY: 'a,b',
+               ovn_const.LB_EXT_IDS_ADDIT_VIP_FIP_KEY: '10.0.0.1'})
+        self.helper.lb_vip_fip_handler(row)
+        self.assertEqual([self._associate(live, '10.0.0.2', additional=True)],
+                         self.mock_add_request.mock_calls)
+
+    def test_lb_vip_fip_handler_lb_gone(self):
+        row, _live = self._new_lb(
+            {'vip': (ovn_const.LB_VIP_PORT_PREFIX, '10.0.0.1')})
+        self.helper._find_ovn_lbs.side_effect = idlutils.RowNotFound
+        self.helper.lb_vip_fip_handler(row)
+        self.mock_add_request.assert_not_called()
+
+    def _associate_again(self, additional, hc_vips):
+        """What the second request for the same floating IP creates."""
+        checks = []
+        for vip in hc_vips:
+            checks.append(mock.Mock(vip=vip, options={}, external_ids={
+                ovn_const.LB_EXT_IDS_HM_VIP: vip.split(':')[0]}))
+        lb = mock.MagicMock(health_check=checks, external_ids={
+            'neutron:vip': '172.26.21.20',
+            ovn_const.LB_EXT_IDS_VIP_FIP_KEY: '10.0.0.123',
+            ovn_const.LB_EXT_IDS_ADDIT_VIP_KEY: '172.25.21.20',
+            ovn_const.LB_EXT_IDS_ADDIT_VIP_FIP_KEY: '10.0.0.123'})
+        with mock.patch.object(self.helper, '_refresh_lb_vips',
+                               return_value=[]):
+            self.helper.handle_vip_fip({
+                'action': ovn_const.REQ_INFO_ACTION_ASSOCIATE,
+                'vip_fip': '10.0.0.123', 'vip_related': ['172.26.21.20'],
+                'additional_vip_fip': additional, 'ovn_lb': lb})
+        return [call.kwargs['vip'] for call in
+                self.helper.ovn_nbdb_api.db_create.call_args_list]
+
+    def test_handle_vip_fip_associate_again(self):
+        # One floating IP may be told of by the port and by the new row.
+        self.assertEqual([], self._associate_again(
+            False, ['172.26.21.20:80', '10.0.0.123:80']))
+        # Each check for itself: a disassociation leaves some behind.
+        self.assertEqual(['10.0.0.123:443'], self._associate_again(
+            False, ['172.26.21.20:80', '172.26.21.20:443', '10.0.0.123:80']))
+
+    def test_handle_vip_fip_associate_additional_again(self):
+        self._associate_again(True, [])
+        self.helper.ovn_nbdb_api.db_set.assert_any_call(
+            'Load_Balancer', mock.ANY, ('external_ids', {
+                ovn_const.LB_EXT_IDS_ADDIT_VIP_FIP_KEY: '10.0.0.123'}))
 
     @mock.patch('ovn_octavia_provider.helper.OvnProviderHelper.'
                 '_find_ovn_lbs')
@@ -10722,6 +10831,23 @@ class TestSettled(ovn_base.TestOvnOctaviaBase):
         self.assertFalse(settled('', **one))
         self.assertFalse(settled(
             '{"m-1": "ONLINE"}', pool_2='member_m-2_10.0.0.1:80_s', **one))
+
+    def test_load_balancer_with_floating_ip(self):
+        port = _Row(external_ids={
+            ovn_const.OVN_PORT_NAME_EXT_ID_KEY:
+                ovn_const.LB_VIP_PORT_PREFIX + 'lb',
+            ovn_const.OVN_PORT_FIP_EXT_ID_KEY: '10.0.0.1'})
+        self.helper.ovn_nbdb_api.lookup.side_effect = None
+        self.helper.ovn_nbdb_api.lookup.return_value = port
+
+        def settled(**ids):
+            return self.helper.settled(_Row(
+                _table=_Row(name='Load_Balancer'), name='lb', external_ids={
+                    ovn_const.LB_EXT_IDS_VIP_PORT_ID_KEY: 'vip', **ids}))
+        # It came while no agent was there to see it.
+        self.assertFalse(settled())
+        self.assertTrue(settled(
+            **{ovn_const.LB_EXT_IDS_VIP_FIP_KEY: '10.0.0.1'}))
 
     def test_the_rest_is_not(self):
         self.assertFalse(self.helper.settled(
