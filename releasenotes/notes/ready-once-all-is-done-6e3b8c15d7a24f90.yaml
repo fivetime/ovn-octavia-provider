@@ -1,0 +1,13 @@
+---
+fixes:
+  - |
+    With ``[ovn] requests_through_agent``, a load balancer becomes ACTIVE
+    only once all of a change is done. Deleting a pool with members or a
+    health monitor, and a batch update of members, made it ACTIVE after their
+    first step: Octavia then took another change, which the steps still to do
+    called ready as well, and creating a health monitor right after its pool
+    could fail with a 409 error.
+  - |
+    A health check result or a change of a router interface no longer makes
+    ACTIVE a load balancer that waits for a change. Only its operating
+    status is updated.
