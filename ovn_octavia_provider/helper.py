@@ -81,6 +81,15 @@ class _VipReach:
         return address in self._addresses
 
 
+# Requests that come from OVN, not from a call of the driver.
+_EVENT_REQ_TYPES = (ovn_const.REQ_TYPE_HM_UPDATE_EVENT,
+                    ovn_const.REQ_TYPE_LB_CREATE_LRP_ASSOC,
+                    ovn_const.REQ_TYPE_LB_DELETE_LRP_ASSOC)
+# What Octavia takes no change of until it is told it is ACTIVE.
+_READY_KINDS = (constants.LOADBALANCERS, constants.LISTENERS,
+                constants.POOLS)
+
+
 class OvnProviderHelper():
 
     def __init__(self, notifier=True, event_lock=None, start=True,
@@ -164,6 +173,7 @@ class OvnProviderHelper():
             ovn_const.REQ_TYPE_HM_UPDATE: self.hm_update,
             ovn_const.REQ_TYPE_HM_DELETE: self.hm_delete,
             ovn_const.REQ_TYPE_HM_UPDATE_EVENT: self.hm_update_event,
+            ovn_const.REQ_TYPE_OPERATION: self._do_operation,
         }
 
     @staticmethod
@@ -941,26 +951,96 @@ class OvnProviderHelper():
             lb, table).execute(check_error=True)
 
     def _handle_request(self, request):
+        status = self._do_request(request)
+        if status and request['type'] in _EVENT_REQ_TYPES:
+            # Nobody asked for it: a load balancer that is not ready waits
+            # for something else.
+            status, _ready = self._split_ready(
+                status, _READY_KINDS + (constants.MEMBERS,))
+        self._report(status)
+
+    def _do_request(self, request):
+        """The status to report of the request, None if it failed."""
         request_type = request['type']
         request_handler = self._lb_request_func_maps.get(request_type)
         try:
             if request_handler:
                 LOG.debug("Handling request %(req)s with info %(info)s",
                           {'req': request_type, 'info': request['info']})
-                status = request_handler(request['info'])
-                if status:
-                    self._update_status_to_octavia(status)
-        except driver_exceptions.UpdateStatusError as e:
-            LOG.error("Error while updating the load balancer status: %s",
-                      e.fault_string)
-            # TODO(haleyb): The resource(s) we were updating status for
-            # should be cleaned-up
+                return request_handler(request['info'])
         except Exception:
             LOG.exception('Unexpected exception in request_handler')
         finally:
             if request_type == ovn_const.REQ_TYPE_POOL_CREATE:
                 # From here on the pool is found in OVN.
                 self._new_pools.pop(request['info'][constants.ID], None)
+        return None
+
+    def _report(self, status):
+        if not status:
+            return
+        try:
+            self._update_status_to_octavia(status)
+        except driver_exceptions.UpdateStatusError as e:
+            LOG.error("Error while updating the load balancer status: %s",
+                      e.fault_string)
+            # TODO(haleyb): The resource(s) we were updating status for
+            # should be cleaned-up
+        except Exception:
+            LOG.exception('Unexpected exception while updating the load '
+                          'balancer status')
+
+    @staticmethod
+    def _split_ready(status, kinds):
+        """The status without what it calls ACTIVE of the kinds, and that.
+
+        The operating statuses stay. The second value has, by kind, whether
+        each object of the status is called ACTIVE.
+        """
+        rest, ready = {}, {}
+        for kind, entries in status.items():
+            if kind not in kinds:
+                rest[kind] = entries
+                continue
+            ready[kind] = {}
+            for entry in entries:
+                is_ready = (entry.get(constants.PROVISIONING_STATUS) ==
+                            constants.ACTIVE)
+                ready[kind][entry[constants.ID]] = is_ready
+                if is_ready:
+                    entry = {key: value for key, value in entry.items()
+                             if key != constants.PROVISIONING_STATUS}
+                if len(entry) > 1:
+                    rest.setdefault(kind, []).append(entry)
+        return rest, ready
+
+    def _do_operation(self, requests):
+        """Do the requests of one call of the driver.
+
+        Each of them says that the load balancer is ready once it is done.
+        Octavia is told after the last, whatever becomes of that one:
+        before it would take changes, and what they made pending would be
+        called ready by the requests still to do.
+        """
+        ready = {}
+        status = None
+        for number, request in enumerate(requests, 1):
+            status = self._do_request(request) or {}
+            if number == len(requests):
+                break
+            status, now_ready = self._split_ready(status, _READY_KINDS)
+            for kind, objects in now_ready.items():
+                ready.setdefault(kind, {}).update(objects)
+            self._report(status)
+        for kind, objects in ready.items():
+            told = {entry[constants.ID] for entry in status.get(kind, ())}
+            left = [{constants.ID: object_id,
+                     constants.PROVISIONING_STATUS: constants.ACTIVE}
+                    for object_id, is_ready in objects.items()
+                    if is_ready and object_id not in told]
+            if left:
+                status[kind] = list(status.get(kind, ())) + left
+        return status
 
     def handle_requests(self, request_type, handler):
         self._lb_request_func_maps[request_type] = handler
@@ -970,6 +1050,31 @@ class OvnProviderHelper():
         if len(self._workers.threads) == 1:
             return self._workers.has('all')
         return self._workers.has(lb_id)
+
+    def add_requests(self, requests):
+        """Take the requests of one call of the driver, in their order."""
+        lb_id = (self._get_operation_lb_id(requests)
+                 if len(requests) > 1 else None)
+        if lb_id:
+            self._workers.submit(lb_id, {
+                'type': ovn_const.REQ_TYPE_OPERATION, 'info': requests})
+            return
+        for request in requests:
+            self.add_request(request)
+
+    def _get_operation_lb_id(self, requests):
+        """The load balancer all the requests are about, None if not one."""
+        if len(self._workers.threads) == 1:
+            return 'all'
+        lb_ids = set()
+        for request in requests:
+            req_type, info = request['type'], request['info']
+            if req_type == ovn_const.REQ_TYPE_POOL_CREATE:
+                self._new_pools[info[constants.ID]] = info[
+                    constants.LOADBALANCER_ID]
+            lb_ids.add(self._get_request_lb_id(req_type, info))
+        lb_ids.discard('')
+        return lb_ids.pop() if len(lb_ids) == 1 else None
 
     def add_request(self, req):
         if len(self._workers.threads) == 1:

@@ -51,8 +51,7 @@ class TestRequests(ovn_base.TestOvnOctaviaBase):
         requests = [{'type': 'lb_create', 'info': {'id': 'lb'}},
                     {'type': 'listener_create', 'info': {'id': 'l'}}]
         self.endpoint.handle({}, requests)
-        self.assertEqual([mock.call(request) for request in requests],
-                         self.helper.add_request.mock_calls)
+        self.helper.add_requests.assert_called_once_with(requests)
 
     def _batch(self):
         self.endpoint.handle({}, [{
@@ -66,13 +65,12 @@ class TestRequests(ovn_base.TestOvnOctaviaBase):
         self._batch()
         self.helper.member_batch_requests.assert_called_once_with(
             'p', [{'id': 'm'}])
-        self.assertEqual([mock.call(request) for request in made],
-                         self.helper.add_request.mock_calls)
+        self.helper.add_requests.assert_called_once_with(made)
 
     def test_a_batch_that_cannot_be_told_gives_the_pool_back(self):
         self.helper.member_batch_requests.side_effect = TypeError()
         self._batch()
-        self.helper.add_request.assert_not_called()
+        self.helper.add_requests.assert_not_called()
         self.helper.fail_pool.assert_called_once_with('p')
 
     def test_stop_takes_what_was_acknowledged_and_not_handed_over(self):
@@ -84,9 +82,9 @@ class TestRequests(ovn_base.TestOvnOctaviaBase):
         server.listener._poll_style_listener.incoming = left
         calls = mock.Mock()
         calls.attach_mock(server.wait, 'wait')
-        calls.attach_mock(self.helper.add_request, 'add')
+        calls.attach_mock(self.helper.add_requests, 'add')
         rpc.stop_server(server, self.helper)
-        self.assertEqual([mock.call.wait(), mock.call.add(request)],
+        self.assertEqual([mock.call.wait(), mock.call.add([request])],
                          calls.mock_calls)
         self.assertEqual([], left)
 
@@ -94,7 +92,7 @@ class TestRequests(ovn_base.TestOvnOctaviaBase):
         server = mock.Mock(listener=None)
         rpc.stop_server(server, self.helper)
         server.wait.assert_called_once_with()
-        self.helper.add_request.assert_not_called()
+        self.helper.add_requests.assert_not_called()
 
     def test_every_agent_takes_them_under_one_name(self):
         with mock.patch.object(rpc.messaging, 'get_rpc_server') as server, \

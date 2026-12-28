@@ -89,24 +89,25 @@ class RequestEndpoint:
         self._helper = helper
 
     def handle(self, ctxt, requests):
+        operation = []
         for request in decode(requests):
             if request['type'] == ovn_const.REQ_TYPE_MEMBER_BATCH_UPDATE:
-                self._member_batch_update(request['info'])
+                operation.extend(self._member_batch_update(request['info']))
             else:
-                self._helper.add_request(request)
+                operation.append(request)
+        if operation:
+            self._helper.add_requests(operation)
 
     def _member_batch_update(self, info):
         pool_id = info[constants.POOL_ID]
         try:
-            requests = self._helper.member_batch_requests(
+            return self._helper.member_batch_requests(
                 pool_id, info[constants.MEMBERS])
         except Exception:
             LOG.exception('Could not tell what to change of the members of '
                           'pool %s', pool_id)
             self._helper.fail_pool(pool_id)
-            return
-        for request in requests:
-            self._helper.add_request(request)
+            return []
 
 
 def start_server(helper):
