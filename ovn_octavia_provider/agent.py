@@ -107,7 +107,8 @@ def OvnProviderAgent(exit_event):
     # short life service invocated by Octavia API.
     maintenance_thread = maintenance.MaintenanceThread()
     maintenance_thread.add_periodics(
-        maintenance.DBInconsistenciesPeriodics(helper.ovn_nbdb_api))
+        maintenance.DBInconsistenciesPeriodics(
+            helper.ovn_nbdb_api, frame_vip_ips=helper._frame_vip_ips))
     maintenance_thread.add_periodics(
         maintenance.DeadChassisPeriodics(
             helper, sb_idl, sb_api))

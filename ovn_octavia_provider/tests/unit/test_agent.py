@@ -65,6 +65,16 @@ class TestOvnProviderAgent(ovn_base.TestOvnOctaviaBase):
         self.assertIs(self.mock_ovn_sb_idl.return_value.holds_event_lock,
                       has_lock())
 
+    def test_old_load_balancers_get_their_vips_as_the_requests_make_them(
+            self):
+        with mock.patch.object(
+                ovn_agent.maintenance, 'DBInconsistenciesPeriodics') as fixes:
+            ovn_agent.OvnProviderAgent(mock.MagicMock())
+        frame = fixes.call_args.kwargs['frame_vip_ips']
+        self.assertEqual('_frame_vip_ips', frame.__name__)
+        self.assertIsInstance(frame.__self__,
+                              ovn_agent.ovn_helper.OvnProviderHelper)
+
     def test_runs_without_the_message_bus(self):
         self.server.side_effect = Exception('no transport')
         ovn_agent.OvnProviderAgent(mock.MagicMock())

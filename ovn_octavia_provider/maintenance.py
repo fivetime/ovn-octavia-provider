@@ -62,8 +62,9 @@ class MaintenanceThread(object):
 
 class DBInconsistenciesPeriodics(object):
 
-    def __init__(self, ovn_nbdb_api):
+    def __init__(self, ovn_nbdb_api, frame_vip_ips=None):
         self.ovn_nbdb_api = ovn_nbdb_api
+        self._frame_vip_ips = frame_vip_ips
         # The VIP ports that users made, which are not to be changed.
         self._user_vip_ports = set()
 
@@ -189,6 +190,33 @@ class DBInconsistenciesPeriodics(object):
         LOG.debug('Maintenance task: device_owner and device_id checked '
                   'for OVN LB VIP ports.')
         self._mark_done('vip-port-owner')
+        raise periodics.NeverAgain()
+
+    @periodics.periodic(spacing=600, run_immediately=True)
+    def refuse_vips_without_backends(self):
+        """Have the load balancers made before it refuse as the new ones do.
+
+        A VIP without backends was left out of OVN, which then dropped
+        what came to it; it is kept now, and OVN told to refuse.
+        """
+        if self._frame_vip_ips is None or self._done(
+                'refuse-without-backends'):
+            raise periodics.NeverAgain()
+        for ovn_lb in self.ovn_nbdb_api.db_list_rows(
+                'Load_Balancer').execute(check_error=True):
+            # Neutron and other providers have load balancers here too.
+            if not ovn_lb.name or (ovn_const.LB_EXT_IDS_VIP_KEY not in
+                                   ovn_lb.external_ids):
+                continue
+            try:
+                self.ovn_nbdb_api.lb_refuse_without_backends(
+                    ovn_lb.uuid, self._frame_vip_ips).execute(
+                        check_error=True)
+            except Exception:
+                LOG.exception('Maintenance task: could not have load '
+                              'balancer %s refuse without backends; its '
+                              'next change does', ovn_lb.name)
+        self._mark_done('refuse-without-backends')
         raise periodics.NeverAgain()
 
     @periodics.periodic(spacing=3600)

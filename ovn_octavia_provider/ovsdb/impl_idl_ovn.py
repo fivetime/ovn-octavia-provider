@@ -238,6 +238,32 @@ class LbUpdateMemberStatusCommand(command.BaseCommand):
         setattr(lb, 'external_ids', external_ids)
 
 
+class LbRefuseWithoutBackendsCommand(command.BaseCommand):
+    """Give a load balancer made before it the option and the empty VIPs.
+
+    The VIPs come from the row as it stands when the transaction is built,
+    under verify(), so a request changing it meanwhile is not undone.
+    """
+    table = 'Load_Balancer'
+
+    def __init__(self, api, lb, frame_vip_ips):
+        super().__init__(api)
+        self.lb = lb
+        self.frame_vip_ips = frame_vip_ips
+
+    def run_idl(self, txn):
+        lb = self.api.lookup(self.table, self.lb)
+        lb.verify('external_ids')
+        lb.verify('vips')
+        options = dict(getattr(lb, 'options', {}),
+                       **ovn_const.LB_OPTIONS_REJECT)
+        if options != lb.options:
+            setattr(lb, 'options', options)
+        vips = self.frame_vip_ips(lb, lb.external_ids)
+        if vips != lb.vips:
+            setattr(lb, 'vips', vips)
+
+
 class OvsdbNbOvnIdl(nb_impl_idl.OvnNbApiIdlImpl, Backend):
     def __init__(self, connection):
         super().__init__(connection)
@@ -272,6 +298,9 @@ class OvsdbNbOvnIdl(nb_impl_idl.OvnNbApiIdlImpl, Backend):
 
     def lb_update_member_status(self, lb_uuid, statuses):
         return LbUpdateMemberStatusCommand(self, lb_uuid, statuses)
+
+    def lb_refuse_without_backends(self, lb_uuid, frame_vip_ips):
+        return LbRefuseWithoutBackendsCommand(self, lb_uuid, frame_vip_ips)
 
     def ls_has_health_check_source(self, switch, source_ip):
         return LsHasHealthCheckSourceCommand(self, switch, source_ip)

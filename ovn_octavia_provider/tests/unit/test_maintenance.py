@@ -304,6 +304,63 @@ class TestDBInconsistenciesPeriodics(ovn_base.TestOvnOctaviaBase):
         net_cli.return_value.get_port.assert_not_called()
         net_cli.return_value.update_port.assert_not_called()
 
+    def _refusing(self, done=False):
+        frame = mock.Mock()
+        self.maint = maintenance.DBInconsistenciesPeriodics(
+            mock.Mock(), frame_vip_ips=frame)
+        mock.patch.object(self.maint, '_done', return_value=done).start()
+        mock.patch.object(self.maint, '_mark_done').start()
+        self.addCleanup(mock.patch.stopall)
+        return frame
+
+    def test_refuse_vips_without_backends(self):
+        frame = self._refusing()
+        ours = mock.Mock(uuid='ours', external_ids={
+            ovn_const.LB_EXT_IDS_VIP_KEY: '10.0.0.1'})
+        ours.name = 'lb'
+        # Neutron's port forwardings and the other provider's rows.
+        other = mock.Mock(uuid='other', external_ids={})
+        other.name = 'pf-floating-ip'
+        self.maint.ovn_nbdb_api.db_list_rows.return_value.\
+            execute.return_value = [ours, other]
+
+        self.assertRaises(periodics.NeverAgain,
+                          self.maint.refuse_vips_without_backends)
+
+        nb = self.maint.ovn_nbdb_api
+        nb.lb_refuse_without_backends.assert_called_once_with('ours', frame)
+        nb.lb_refuse_without_backends.return_value.execute.\
+            assert_called_once_with(check_error=True)
+        self.maint._mark_done.assert_called_once_with(
+            'refuse-without-backends')
+
+    def test_refuse_vips_without_backends_one_failing(self):
+        # Another agent may have deleted it meanwhile; the rest goes on.
+        self._refusing()
+        rows = []
+        for uuid in ('gone', 'here'):
+            row = mock.Mock(uuid=uuid, external_ids={
+                ovn_const.LB_EXT_IDS_VIP_KEY: '10.0.0.1'})
+            row.name = uuid
+            rows.append(row)
+        nb = self.maint.ovn_nbdb_api
+        nb.db_list_rows.return_value.execute.return_value = rows
+        nb.lb_refuse_without_backends.return_value.execute.side_effect = [
+            RuntimeError('gone'), None]
+
+        self.assertRaises(periodics.NeverAgain,
+                          self.maint.refuse_vips_without_backends)
+
+        self.assertEqual(2, nb.lb_refuse_without_backends.call_count)
+        self.maint._mark_done.assert_called_once_with(
+            'refuse-without-backends')
+
+    def test_refuse_vips_without_backends_done(self):
+        self._refusing(done=True)
+        self.assertRaises(periodics.NeverAgain,
+                          self.maint.refuse_vips_without_backends)
+        self.maint.ovn_nbdb_api.db_list_rows.assert_not_called()
+
     @mock.patch('ovn_octavia_provider.common.clients.get_neutron_client')
     def test_check_vip_ports(self, net_cli):
         def row(name, port=None, *additional):

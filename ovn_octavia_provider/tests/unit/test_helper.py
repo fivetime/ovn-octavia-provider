@@ -977,6 +977,7 @@ class TestOvnProviderHelper(ovn_base.TestOvnOctaviaBase):
                 'enabled': 'False'},
             name=mock.ANY,
             protocol=[],
+            options={'reject': 'true'},
             selection_fields=['ip_src', 'ip_dst', 'tp_src', 'tp_dst'])
 
     @mock.patch('ovn_octavia_provider.common.clients.get_neutron_client')
@@ -996,6 +997,7 @@ class TestOvnProviderHelper(ovn_base.TestOvnOctaviaBase):
                 'enabled': 'True'},
             name=mock.ANY,
             protocol=[],
+            options={'reject': 'true'},
             selection_fields=['ip_src', 'ip_dst', 'tp_src', 'tp_dst'])
 
     @mock.patch('ovn_octavia_provider.common.clients.get_neutron_client')
@@ -1020,6 +1022,7 @@ class TestOvnProviderHelper(ovn_base.TestOvnOctaviaBase):
                 'enabled': 'True'},
             name=mock.ANY,
             protocol=[],
+            options={'reject': 'true'},
             selection_fields=['ip_src', 'ip_dst', 'tp_src', 'tp_dst'])
 
     @mock.patch('ovn_octavia_provider.common.clients.get_neutron_client')
@@ -1079,6 +1082,7 @@ class TestOvnProviderHelper(ovn_base.TestOvnOctaviaBase):
                 'enabled': 'True'},
             name=mock.ANY,
             protocol=[],
+            options={'reject': 'true'},
             selection_fields=['ip_src', 'ip_dst', 'tp_src', 'tp_dst'])
         expected_calls = [
             mock.call('port_vip_id'),
@@ -1110,6 +1114,7 @@ class TestOvnProviderHelper(ovn_base.TestOvnOctaviaBase):
                 'enabled': 'True'},
             name=mock.ANY,
             protocol=[],
+            options={'reject': 'true'},
             selection_fields=['ip_src', 'ip_dst', 'tp_src', 'tp_dst'])
         self.helper._update_lb_to_lr_association.assert_called_once_with(
             self.ovn_lb, self.router
@@ -1139,6 +1144,7 @@ class TestOvnProviderHelper(ovn_base.TestOvnOctaviaBase):
                 'enabled': 'True'},
             name=mock.ANY,
             protocol=[],
+            options={'reject': 'true'},
             selection_fields=['ip_src', 'ip_dst', 'tp_src', 'tp_dst'])
 
     @mock.patch('ovn_octavia_provider.common.clients.get_neutron_client')
@@ -1172,6 +1178,7 @@ class TestOvnProviderHelper(ovn_base.TestOvnOctaviaBase):
                 'enabled': 'True'},
             name=mock.ANY,
             protocol=protocol.lower(),
+            options={'reject': 'true'},
             selection_fields=['ip_src', 'ip_dst', 'tp_src', 'tp_dst'])
         if provider:
             self.helper._update_lb_to_ls_association.assert_not_called()
@@ -1957,7 +1964,8 @@ class TestOvnProviderHelper(ovn_base.TestOvnOctaviaBase):
             mock.call('Load_Balancer', self.ovn_lb.uuid, ('external_ids', {
                 'listener_%s' % self.listener_id: '80:'})),
             mock.call('Load_Balancer', self.ovn_lb.uuid,
-                      ('vips', {}))]
+                      ('vips', {'10.22.33.4:80': '',
+                                '123.123.123.123:80': ''}))]
         self.helper.ovn_nbdb_api.db_set.assert_has_calls(
             expected_calls)
         self.assertEqual(
@@ -2446,7 +2454,9 @@ class TestOvnProviderHelper(ovn_base.TestOvnOctaviaBase):
             mock.call('Load_Balancer', self.ovn_lb.uuid,
                       ('external_ids',
                           {'pool_%s:D' % self.pool_id: self.member_line})),
-            mock.call('Load_Balancer', self.ovn_lb.uuid, ('vips', {}))]
+            mock.call('Load_Balancer', self.ovn_lb.uuid,
+                      ('vips', {'10.22.33.4:80': '',
+                                '123.123.123.123:80': ''}))]
         self.helper.ovn_nbdb_api.db_set.assert_has_calls(
             expected_calls)
 
@@ -2472,7 +2482,9 @@ class TestOvnProviderHelper(ovn_base.TestOvnOctaviaBase):
             'Load_Balancer', self.ovn_lb.uuid,
             'external_ids', 'pool_%s' % self.pool_id)
         expected_calls = [
-            mock.call('Load_Balancer', self.ovn_lb.uuid, ('vips', {})),
+            mock.call('Load_Balancer', self.ovn_lb.uuid,
+                      ('vips', {'10.22.33.4:80': '',
+                                '123.123.123.123:80': ''})),
             mock.call(
                 'Load_Balancer', self.ovn_lb.uuid,
                 ('external_ids', {
@@ -5963,7 +5975,7 @@ class TestOvnProviderHelper(ovn_base.TestOvnOctaviaBase):
         self.ovn_lb.external_ids[ovn_const.OVN_MEMBER_STATUS_KEY] = \
             '{"%s": "%s"}' % (self.member_id, constants.OFFLINE)
         ret = self.helper._frame_vip_ips(self.ovn_lb, self.ovn_lb.external_ids)
-        expected = {}
+        expected = {'10.22.33.4:80': '', '123.123.123.123:80': ''}
         self.assertEqual(expected, ret)
 
     def test__frame_lb_vips_no_vip_fip(self):
@@ -5978,7 +5990,8 @@ class TestOvnProviderHelper(ovn_base.TestOvnOctaviaBase):
         ret = self.helper._frame_vip_ips(self.ovn_lb, self.ovn_lb.external_ids)
         expected = {'10.22.33.4:80': '192.168.2.149:1010',
                     '10.24.34.4:80': '192.168.2.149:1010',
-                    '123.123.123.123:80': '192.168.2.149:1010'}
+                    '123.123.123.123:80': '192.168.2.149:1010',
+                    '[2001:db8::1]:80': ''}
         self.assertEqual(expected, ret)
 
     def test__frame_lb_vips_additional_vips_mixing_member_ipv4_ipv6(self):
@@ -6010,11 +6023,37 @@ class TestOvnProviderHelper(ovn_base.TestOvnOctaviaBase):
              self.member_port, self.member_subnet_id))
         self.ovn_lb.external_ids['pool_%s' % self.pool_id] = self.member_line
         ret = self.helper._frame_vip_ips(self.ovn_lb, self.ovn_lb.external_ids)
-        expected = {'[2001:db8::1]:80': '[2001:db8::3]:1010'}
+        expected = {'10.22.33.4:80': '',
+                    '10.24.34.4:80': '',
+                    '123.123.123.123:80': '',
+                    '[2001:db8::1]:80': '[2001:db8::3]:1010'}
         self.assertEqual(expected, ret)
 
     def test__frame_lb_vips_disabled(self):
         self.ovn_lb.external_ids['enabled'] = 'False'
+        ret = self.helper._frame_vip_ips(self.ovn_lb, self.ovn_lb.external_ids)
+        self.assertEqual({}, ret)
+
+    def test__frame_lb_vips_listener_without_pool(self):
+        # Kept with no backend, for OVN to refuse what comes to it.
+        self.ovn_lb.external_ids['listener_%s' % self.listener_id] = '80:'
+        ret = self.helper._frame_vip_ips(self.ovn_lb, self.ovn_lb.external_ids)
+        self.assertEqual({'10.22.33.4:80': '', '123.123.123.123:80': ''}, ret)
+
+    def test__frame_lb_vips_pool_without_members(self):
+        self.ovn_lb.external_ids['pool_%s' % self.pool_id] = ''
+        ret = self.helper._frame_vip_ips(self.ovn_lb, self.ovn_lb.external_ids)
+        self.assertEqual({'10.22.33.4:80': '', '123.123.123.123:80': ''}, ret)
+
+    def test__frame_lb_vips_pool_not_stored(self):
+        self.ovn_lb.external_ids.pop('pool_%s' % self.pool_id)
+        ret = self.helper._frame_vip_ips(self.ovn_lb, self.ovn_lb.external_ids)
+        self.assertEqual({'10.22.33.4:80': '', '123.123.123.123:80': ''}, ret)
+
+    def test__frame_lb_vips_disabled_listener_has_no_entry(self):
+        value = self.ovn_lb.external_ids.pop('listener_%s' % self.listener_id)
+        self.ovn_lb.external_ids['listener_%s:%s' % (
+            self.listener_id, ovn_const.DISABLED_RESOURCE_SUFFIX)] = value
         ret = self.helper._frame_vip_ips(self.ovn_lb, self.ovn_lb.external_ids)
         self.assertEqual({}, ret)
 

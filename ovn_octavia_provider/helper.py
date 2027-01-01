@@ -2128,16 +2128,14 @@ class OvnProviderHelper():
                 continue
 
             vip_port, pool_id = self._extract_listener_key_value(v)
-            if not vip_port or not pool_id:
+            if not vip_port:
                 continue
 
-            if pool_id not in lb_external_ids or not lb_external_ids[pool_id]:
-                continue
-
+            # A VIP stays without backends, for OVN to refuse its traffic.
             ips_v4 = []
             ips_v6 = []
             for mb_ip, mb_port, mb_subnet, mb_id in self._extract_member_info(
-                    lb_external_ids[pool_id]):
+                    lb_external_ids.get(pool_id)):
                 if not self._is_member_offline(ovn_lb, mb_id):
                     if netaddr.IPNetwork(
                             mb_ip).version == n_const.IP_VERSION_6:
@@ -2146,19 +2144,17 @@ class OvnProviderHelper():
                         ips_v4.append(f'{mb_ip}:{mb_port}')
 
             for lb_vip in lb_vips:
-                if ips_v4 and netaddr.IPNetwork(
-                        lb_vip).version == n_const.IP_VERSION_4:
+                if netaddr.IPNetwork(lb_vip).version == n_const.IP_VERSION_4:
                     vip_ips[lb_vip + ':' + vip_port] = ','.join(ips_v4)
-                if ips_v6 and netaddr.IPNetwork(
-                        lb_vip).version == n_const.IP_VERSION_6:
+                else:
                     lb_vip = f'[{lb_vip}]'
                     vip_ips[lb_vip + ':' + vip_port] = ','.join(ips_v6)
 
-            if ips_v4 and vip_fip:
+            if vip_fip:
                 if netaddr.IPNetwork(vip_fip).version == n_const.IP_VERSION_4:
                     vip_ips[vip_fip + ':' + vip_port] = ','.join(ips_v4)
 
-            if ips_v4 and additional_vip_fips:
+            if additional_vip_fips:
                 for addi_vip_fip in additional_vip_fips.split(','):
                     if netaddr.IPNetwork(
                             addi_vip_fip).version == n_const.IP_VERSION_4:
@@ -2388,6 +2384,7 @@ class OvnProviderHelper():
             'name': loadbalancer[constants.ID],
             'protocol': protocol,
             'external_ids': external_ids,
+            'options': dict(ovn_const.LB_OPTIONS_REJECT),
             'selection_fields': self._get_selection_keys(lb_algorithm)}
         try:
             self.ovn_nbdb_api.db_create(

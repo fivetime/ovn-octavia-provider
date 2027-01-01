@@ -746,3 +746,36 @@ class TestLbUpdateMemberStatusCommand(base.BaseTestCase):
         self.assertEqual(
             {'a': 'ONLINE'},
             jsonutils.loads(external_ids[ovn_const.OVN_MEMBER_STATUS_KEY]))
+
+
+class TestLbRefuseWithoutBackendsCommand(base.BaseTestCase):
+
+    def setUp(self):
+        super().setUp()
+        self.lb = mock.Mock(external_ids={'listener_a': '80:'},
+                            options={'affinity_timeout': '10'},
+                            vips={})
+        self.api = mock.Mock()
+        self.api.lookup.return_value = self.lb
+        self.frame = mock.Mock(return_value={'10.0.0.1:80': ''})
+
+    def _run(self):
+        impl_idl_ovn.LbRefuseWithoutBackendsCommand(
+            self.api, 'lb', self.frame).run_idl(mock.Mock())
+
+    def test_sets_the_option_and_the_vips_of_the_row_at_commit(self):
+        self._run()
+        self.api.lookup.assert_called_once_with('Load_Balancer', 'lb')
+        self.lb.verify.assert_has_calls(
+            [mock.call('external_ids'), mock.call('vips')], any_order=True)
+        self.frame.assert_called_once_with(self.lb, self.lb.external_ids)
+        self.assertEqual({'affinity_timeout': '10', 'reject': 'true'},
+                         self.lb.options)
+        self.assertEqual({'10.0.0.1:80': ''}, self.lb.vips)
+
+    def test_leaves_what_is_already_so(self):
+        vips, options = {'10.0.0.1:80': ''}, {'reject': 'true'}
+        self.lb.vips, self.lb.options = vips, options
+        self._run()
+        self.assertIs(vips, self.lb.vips)
+        self.assertIs(options, self.lb.options)
