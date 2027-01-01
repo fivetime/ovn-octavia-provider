@@ -152,6 +152,8 @@ OVN_CONTROLLER_BINARY = 'ovn-controller'
 
 # max timeout for request
 
+# OVN refuses what comes to a VIP that has no backend.
+LB_OPTIONS_REJECT = {'reject': 'true'}
 AFFINITY_TIMEOUT = "affinity_timeout"
 # This driver only supports SOURCE_IP sesssion persistency option
 OVN_NATIVE_SESSION_PERSISTENCE = [constants.SESSION_PERSISTENCE_SOURCE_IP]
