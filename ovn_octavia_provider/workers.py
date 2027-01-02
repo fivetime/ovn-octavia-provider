@@ -70,6 +70,18 @@ class OrderedWorkers:
         with self._changed:
             return key in self._waiting or bool(self._held)
 
+    def take(self, key, wanted):
+        """The requests that wait first for the key, while they are wanted.
+
+        For the request of the key that runs, to do them along with itself.
+        """
+        taken = []
+        with self._changed:
+            waiting = self._waiting.get(key)
+            while waiting and wanted(waiting[0]):
+                taken.append(waiting.popleft())
+        return taken
+
     def close(self):
         """Accept nothing more; the threads end once all is done."""
         with self._changed:

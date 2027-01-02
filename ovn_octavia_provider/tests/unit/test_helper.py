@@ -295,14 +295,25 @@ class TestOvnProviderHelper(ovn_base.TestOvnOctaviaBase):
     @mock.patch.object(ovn_helper.OvnProviderHelper, '_get_member_port')
     @mock.patch.object(ovn_helper.OvnProviderHelper, '_ensure_hm_ovn_port')
     def test__update_hm_member_names_the_leaving_member(
-            self, ensure_hm_port, get_lsp, update_ipm):
-        ensure_hm_port.return_value = {'fixed_ips': [{
-            'subnet_id': self.member_subnet_id, 'ip_address': '10.0.0.4'}]}
+            self, ensure_hm_port, get_port, update_ipm):
         self.helper._update_hm_member(
             self.ovn_lb, 'pool_%s' % self.pool_id, self.member_address,
             delete=True, member_id=self.member_id)
         self.assertEqual(self.member_id,
                          update_ipm.call_args.kwargs['member_id'])
+        self.assertTrue(update_ipm.call_args.kwargs['delete'])
+        # Its port may be gone already, and is not needed to forget it.
+        get_port.assert_not_called()
+        ensure_hm_port.assert_not_called()
+
+    @mock.patch.object(ovn_helper.OvnProviderHelper, '_get_member_port',
+                       return_value=None)
+    def test__update_hm_member_leaving_without_a_port(self, get_port):
+        self.helper._update_hm_member(
+            self.ovn_lb, 'pool_%s' % self.pool_id, self.member_address,
+            delete=True, member_id=self.member_id)
+        (self.helper.ovn_nbdb_api.lb_del_ip_port_mapping.
+            assert_called_once_with(self.ovn_lb.uuid, self.member_address))
 
     @mock.patch.object(ovn_helper.OvnProviderHelper, '_execute_commands')
     @mock.patch.object(ovn_helper.OvnProviderHelper, '_refresh_lb_vips')
@@ -10539,39 +10550,65 @@ class TestOperations(ovn_base.TestOvnOctaviaBase):
                                       'provisioning_status': 'DELETED'}]))
         for handler in self.handlers.values():
             handler.assert_called_once()
-        self.assertEqual([[None], [None], ['ACTIVE']],
-                         self._provisioning('loadbalancers'))
-        self.assertEqual([[None], [None], ['ACTIVE']],
-                         self._provisioning('listeners'))
+        self.assertEqual([['ACTIVE']], self._provisioning('loadbalancers'))
+        self.assertEqual([['ACTIVE']], self._provisioning('listeners'))
         # Not ACTIVE while it is being deleted, nor once it is.
-        self.assertEqual([[None], [None], ['DELETED']],
-                         self._provisioning('pools'))
-        # What is told of the members and of the health does not wait.
-        self.assertEqual(deleted, self.reported[1]['members'])
-        self.assertEqual({'id': 'loadbalancer', 'operating_status': 'ONLINE'},
-                         self.reported[0]['loadbalancers'][0])
+        self.assertEqual([['DELETED']], self._provisioning('pools'))
+        self.assertEqual(deleted, self.reported[0]['members'])
+        self.assertEqual('ONLINE', self.reported[0]['loadbalancers'][0][
+            'operating_status'])
+
+    def test_octavia_is_told_once(self):
+        self._do(self._status(), self._status(), self._status())
+        self.assertEqual(1, len(self.reported))
+
+    def test_what_a_later_request_tells_stands(self):
+        self._do(self._status(), self._status(operating='ERROR'), None,
+                 last=ovn_const.REQ_TYPE_HANDLE_MEMBER_DVR)
+        for kind in ('loadbalancers', 'listeners', 'pools'):
+            self.assertEqual(
+                [{'id': kind[:-1], 'provisioning_status': 'ACTIVE',
+                  'operating_status': 'ERROR'}], self.reported[0][kind])
+
+    def test_ready_after_an_error_of_an_earlier_request(self):
+        self._do(self._status('ERROR'), self._status(), None)
+        self.assertEqual([['ACTIVE']], self._provisioning('pools'))
+
+    def test_the_load_balancer_is_read_once(self):
+        get = self.helper._octavia_driver_lib.get_loadbalancer
+        read = mock.Mock(side_effect=lambda info: self.helper._octavia_lb(
+            'lb') and None)
+        with mock.patch.dict(self.helper._lb_request_func_maps, {
+                ovn_const.REQ_TYPE_MEMBER_CREATE: read,
+                ovn_const.REQ_TYPE_MEMBER_DELETE: read}):
+            self.helper.add_requests([
+                {'type': ovn_const.REQ_TYPE_MEMBER_CREATE,
+                 'info': [{'id': 'm', 'pool_id': 'pool'}]},
+                {'type': ovn_const.REQ_TYPE_MEMBER_DELETE,
+                 'info': [{'id': 'n', 'pool_id': 'pool'}]}])
+            self.assertEqual(2, read.call_count)
+            get.assert_called_once_with('lb')
+            # Another operation reads it again.
+            self.helper._handle_request(
+                {'type': ovn_const.REQ_TYPE_MEMBER_CREATE,
+                 'info': [{'id': 'm', 'pool_id': 'pool'}]})
+        self.assertEqual(2, get.call_count)
 
     def test_ready_when_the_last_has_nothing_to_tell(self):
         self._do(self._status(), self._status(), None,
                  last=ovn_const.REQ_TYPE_HANDLE_MEMBER_DVR)
-        self.assertEqual(3, len(self.reported))
         for kind in ('loadbalancers', 'listeners', 'pools'):
-            self.assertEqual([[None], [None], ['ACTIVE']],
-                             self._provisioning(kind))
-        # The health was told, and may have changed since.
-        self.assertNotIn('operating_status',
-                         self.reported[2]['loadbalancers'][0])
+            self.assertEqual([['ACTIVE']], self._provisioning(kind))
 
     def test_ready_when_the_last_fails(self):
         self._do(self._status(), self._status(), ValueError())
-        self.assertEqual(['ACTIVE'], self._provisioning('loadbalancers')[-1])
+        self.assertEqual([['ACTIVE']], self._provisioning('loadbalancers'))
 
     def test_ready_when_the_first_fails(self):
         self._do(ValueError(), self._status(), self._status())
-        self.assertEqual([[None], ['ACTIVE']],
-                         self._provisioning('loadbalancers'))
+        self.assertEqual([['ACTIVE']], self._provisioning('loadbalancers'))
 
-    def test_an_error_does_not_wait(self):
+    def test_an_error_does_not_become_ready(self):
         self._do(self._status('ERROR'), None, None)
         self.assertEqual([['ERROR']], self._provisioning('loadbalancers'))
         self.assertEqual([['ERROR']], self._provisioning('pools'))
@@ -10579,18 +10616,8 @@ class TestOperations(ovn_base.TestOvnOctaviaBase):
     def test_what_was_deleted_is_not_ready_afterwards(self):
         deleted = [{'id': 'pool', 'provisioning_status': 'DELETED'}]
         self._do(self._status(), self._status(pools=deleted), None)
-        self.assertEqual([[None], ['DELETED'], []],
-                         self._provisioning('pools'))
-        self.assertEqual(['ACTIVE'], self._provisioning('loadbalancers')[-1])
-
-    def test_a_report_octavia_does_not_take(self):
-        report = mock.Mock(side_effect=[
-            exceptions.UpdateStatusError(), None, None])
-        with mock.patch.object(self.helper, '_update_status_to_octavia',
-                               report):
-            self._do(self._status(), self._status(), None)
-        self.assertEqual('ACTIVE', report.call_args.args[0][
-            'loadbalancers'][0]['provisioning_status'])
+        self.assertEqual([['DELETED']], self._provisioning('pools'))
+        self.assertEqual([['ACTIVE']], self._provisioning('loadbalancers'))
 
     def test_they_run_as_one_request_of_their_load_balancer(self):
         self._do(None, None, None)
@@ -10667,6 +10694,83 @@ class TestOperations(ovn_base.TestOvnOctaviaBase):
                 'pools': [{'id': 'pool', 'operating_status': 'ERROR'}],
                 'members': [{'id': 'm', 'operating_status': 'ERROR'}]}],
                 self.reported)
+
+    def _events(self, *members):
+        """Health check events, one for each (row, member, status)."""
+        self.verdicts = {
+            number: ([member], status)
+            for number, (_row, member, status) in enumerate(members)}
+        mock.patch.object(
+            self.helper, '_hm_event_verdict',
+            side_effect=lambda ovn_lb, info: self.verdicts[info['n']]).start()
+        mock.patch.object(self.helper, '_hm_event_news',
+                          side_effect=lambda lb, ids, status: ids).start()
+        self.stored = mock.patch.object(
+            self.helper, '_update_external_ids_member_status').start()
+        self.current = mock.patch.object(
+            self.helper, '_get_current_operating_statuses',
+            side_effect=lambda ovn_lb, member_ids: {'members': [
+                {'id': member, 'operating_status': 'ERROR'}
+                for member in member_ids]}).start()
+        return [{'type': ovn_const.REQ_TYPE_HM_UPDATE_EVENT,
+                 'info': {'ovn_lbs': [row], 'n': number}}
+                for number, (row, _member, _status) in enumerate(members)]
+
+    def test_events_that_wait_are_told_of_together(self):
+        row = mock.Mock(uuid='row')
+        row.name = 'lb'
+        first, second, third = self._events(
+            (row, 'm1', 'ERROR'), (row, 'm2', 'ERROR'), (row, 'm1', 'ONLINE'))
+        with mock.patch.object(self.helper._workers, 'take',
+                               return_value=[second, third]) as take:
+            self.helper._handle_request(first)
+        self.assertEqual('lb', take.call_args.args[0])
+        wanted = take.call_args.args[1]
+        self.assertTrue(wanted(second))
+        self.assertFalse(wanted({'type': ovn_const.REQ_TYPE_MEMBER_CREATE}))
+        # Each is recorded, in its turn.
+        self.assertEqual(
+            [mock.call(row, [('m1', 'ERROR')]),
+             mock.call(row, [('m2', 'ERROR')]),
+             mock.call(row, [('m1', 'ONLINE')])], self.stored.mock_calls)
+        self.current.assert_called_once_with(row, member_ids=['m1', 'm2'])
+        self.assertEqual(1, len(self.reported))
+
+    def test_an_event_that_fails_does_not_silence_the_others(self):
+        row = mock.Mock(uuid='row')
+        row.name = 'lb'
+        first, second, third = self._events(
+            (row, 'm1', 'ERROR'), (row, 'm2', 'ERROR'), (row, 'm3', 'ERROR'))
+        self.stored.side_effect = [None, ValueError(), None]
+        with mock.patch.object(self.helper._workers, 'take',
+                               return_value=[second, third]):
+            self.helper._handle_request(first)
+        self.current.assert_called_once_with(row, member_ids=['m1', 'm3'])
+        self.assertEqual(1, len(self.reported))
+
+    def test_events_of_the_rows_of_a_load_balancer_read_it_once(self):
+        tcp, udp = mock.Mock(uuid='tcp'), mock.Mock(uuid='udp')
+        tcp.name = udp.name = 'lb'
+        first, second = self._events((tcp, 'm1', 'ERROR'),
+                                     (udp, 'm2', 'ERROR'))
+        self.current.side_effect = (
+            lambda ovn_lb, member_ids: self.helper._octavia_lb('lb') and {})
+        with mock.patch.object(self.helper._workers, 'take',
+                               return_value=[second]):
+            self.helper._handle_request(first)
+        self.assertEqual(2, self.current.call_count)
+        (self.helper._octavia_driver_lib.get_loadbalancer.
+            assert_called_once_with('lb'))
+
+    def test_with_one_worker_events_of_any_load_balancer_are_taken(self):
+        self.helper._workers.threads = [None]
+        row = mock.Mock(uuid='row')
+        row.name = 'lb'
+        first, = self._events((row, 'm1', 'ERROR'))
+        with mock.patch.object(self.helper._workers, 'take',
+                               return_value=[]) as take:
+            self.helper._handle_request(first)
+        self.assertEqual('all', take.call_args.args[0])
 
     def test_an_event_with_nothing_to_tell(self):
         status = {'pools': [{'id': 'p', 'provisioning_status': 'ACTIVE'}]}

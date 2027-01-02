@@ -12,7 +12,9 @@
 #    License for the specific language governing permissions and limitations
 #    under the License.
 
+import collections
 import functools
+import threading
 
 import netaddr
 import openstack
@@ -36,6 +38,13 @@ from ovn_octavia_provider import rpc
 
 
 LOG = logging.getLogger(__name__)
+
+
+# The VIPs of the load balancer of a pool, which never change. Octavia
+# reads a whole load balancer to tell them.
+_POOL_VIPS = collections.OrderedDict()
+_POOL_VIPS_LOCK = threading.Lock()
+_POOL_VIPS_MAX = 10000
 
 
 def _one_message(call):
@@ -434,10 +443,20 @@ class OvnProviderDriver(driver_base.ProviderDriver):
                 lb_vips.extend(ovn_lb.external_ids.get(
                     ovn_const.LB_EXT_IDS_ADDIT_VIP_KEY).split(','))
             return lb_vips
+        with _POOL_VIPS_LOCK:
+            lb_vips = _POOL_VIPS.get(pool_id)
+        if lb_vips:
+            return list(lb_vips)
         lib = self._ovn_helper._octavia_driver_lib
         pool = lib.get_pool(pool_id)
         lb = lib.get_loadbalancer(pool.loadbalancer_id) if pool else None
-        return self._vips_of(lb) if lb else []
+        lb_vips = self._vips_of(lb) if lb else []
+        if lb_vips:
+            with _POOL_VIPS_LOCK:
+                _POOL_VIPS[pool_id] = tuple(lb_vips)
+                while len(_POOL_VIPS) > _POOL_VIPS_MAX:
+                    _POOL_VIPS.popitem(last=False)
+        return lb_vips
 
     @staticmethod
     def _vips_of(loadbalancer):
