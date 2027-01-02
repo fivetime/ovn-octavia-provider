@@ -2505,6 +2505,8 @@ class TestThroughAgent(ovn_base.TestOvnOctaviaBase):
                         group='ovn')
         self.send = mock.patch.object(rpc, 'send').start()
         self.mock_ovn_nb_idl.reset_mock()
+        ovn_driver._POOL_VIPS.clear()
+        self.addCleanup(ovn_driver._POOL_VIPS.clear)
         self.driver = ovn_driver.OvnProviderDriver()
         self.lib = self.driver._ovn_helper._octavia_driver_lib = mock.Mock()
         self.lib.get_loadbalancer.return_value = mock.Mock(
@@ -2567,6 +2569,7 @@ class TestThroughAgent(ovn_base.TestOvnOctaviaBase):
                           self.driver.member_create, self.member)
         self.lib.get_loadbalancer.return_value.additional_vips = [
             {'ip_address': '2001:db8::5'}]
+        ovn_driver._POOL_VIPS.clear()
         self.driver.member_create(self.member)
         self.lib.get_pool.assert_called_with(self.pool_id)
         self.assertEqual(1, self.send.call_count)
@@ -2590,6 +2593,24 @@ class TestThroughAgent(ovn_base.TestOvnOctaviaBase):
                    'subnet_id': self.member_subnet_id,
                    'admin_state_up': True}]}}],
             self._sent())
+
+    def test_the_vips_of_a_pool_are_asked_for_once(self):
+        self.driver.member_batch_update(self.pool_id, [self.member])
+        ovn_driver.OvnProviderDriver().member_batch_update(
+            self.pool_id, [self.member])
+        self.lib.get_loadbalancer.assert_called_once_with(
+            self.lib.get_pool.return_value.loadbalancer_id)
+        self.lib.get_pool.assert_called_once_with(self.pool_id)
+        self.member.address = 'fc00::1'
+        self.assertRaises(ovn_exc.IPVersionsMixingNotSupportedError,
+                          self.driver.member_batch_update,
+                          self.pool_id, [self.member])
+
+    def test_a_pool_octavia_does_not_have_yet_is_asked_for_again(self):
+        self.lib.get_pool.return_value = None
+        self.assertEqual([], self.driver._lb_vips(self.pool_id))
+        self.assertEqual([], self.driver._lb_vips(self.pool_id))
+        self.assertEqual(2, self.lib.get_pool.call_count)
 
     def test_health_checks_are_taken_as_supported(self):
         self.driver.health_monitor_create(data_models.HealthMonitor(

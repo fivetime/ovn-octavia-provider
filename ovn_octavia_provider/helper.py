@@ -88,6 +88,8 @@ _EVENT_REQ_TYPES = (ovn_const.REQ_TYPE_HM_UPDATE_EVENT,
 # What Octavia takes no change of until it is told it is ACTIVE.
 _READY_KINDS = (constants.LOADBALANCERS, constants.LISTENERS,
                 constants.POOLS)
+# In what an operation gathers, whether an earlier request called it ready.
+_READY = 'ready'
 
 
 class OvnProviderHelper():
@@ -97,6 +99,8 @@ class OvnProviderHelper():
         """:param connect: False for what only asks Octavia and Neutron."""
         self._workers = workers.OrderedWorkers(
             self._handle_request, ovn_conf.get_request_workers())
+        # What the operation a thread is doing has read from Octavia.
+        self._operation = threading.local()
         # The load balancers of the pools about to be created.
         self._new_pools = {}
         # One of them is held by whoever adds a user to the health monitor
@@ -1015,32 +1019,56 @@ class OvnProviderHelper():
         return rest, ready
 
     def _do_operation(self, requests):
-        """Do the requests of one call of the driver.
+        """Do the requests of one call of the driver, and tell of them once.
 
         Each of them says that the load balancer is ready once it is done.
         Octavia is told after the last, whatever becomes of that one:
         before it would take changes, and what they made pending would be
-        called ready by the requests still to do.
+        called ready by the requests still to do. What a request tells of
+        an object stands for what the ones before it told.
         """
-        ready = {}
-        status = None
-        for number, request in enumerate(requests, 1):
-            status = self._do_request(request) or {}
-            if number == len(requests):
-                break
-            status, now_ready = self._split_ready(status, _READY_KINDS)
-            for kind, objects in now_ready.items():
-                ready.setdefault(kind, {}).update(objects)
-            self._report(status)
-        for kind, objects in ready.items():
-            told = {entry[constants.ID] for entry in status.get(kind, ())}
-            left = [{constants.ID: object_id,
-                     constants.PROVISIONING_STATUS: constants.ACTIVE}
-                    for object_id, is_ready in objects.items()
-                    if is_ready and object_id not in told]
-            if left:
-                status[kind] = list(status.get(kind, ())) + left
-        return status
+        told = {}
+        self._operation.lbs = {}
+        try:
+            for number, request in enumerate(requests, 1):
+                status = self._do_request(request) or {}
+                ready = {}
+                if number < len(requests):
+                    status, ready = self._split_ready(status, _READY_KINDS)
+                for kind, entries in status.items():
+                    for entry in entries:
+                        known = told.setdefault(kind, {}).setdefault(
+                            entry[constants.ID], {})
+                        known.update(entry)
+                        if constants.PROVISIONING_STATUS in entry:
+                            known.pop(_READY, None)
+                for kind, objects in ready.items():
+                    for object_id, is_ready in objects.items():
+                        entry = told.setdefault(kind, {}).setdefault(
+                            object_id, {constants.ID: object_id})
+                        # Called ready once the last request is done.
+                        if is_ready:
+                            entry.pop(constants.PROVISIONING_STATUS, None)
+                        entry[_READY] = is_ready
+        finally:
+            del self._operation.lbs
+        result = {}
+        for kind, entries in told.items():
+            for entry in entries.values():
+                if entry.pop(_READY, False):
+                    entry[constants.PROVISIONING_STATUS] = constants.ACTIVE
+                if len(entry) > 1:
+                    result.setdefault(kind, []).append(entry)
+        return result
+
+    def _octavia_lb(self, lb_id):
+        """The load balancer as Octavia has it, read once in an operation."""
+        read = getattr(self._operation, 'lbs', None)
+        if read is None:
+            return self._octavia_driver_lib.get_loadbalancer(lb_id)
+        if lb_id not in read:
+            read[lb_id] = self._octavia_driver_lib.get_loadbalancer(lb_id)
+        return read[lb_id]
 
     def handle_requests(self, request_type, handler):
         self._lb_request_func_maps[request_type] = handler
@@ -4605,6 +4633,13 @@ class OvnProviderHelper():
         for mb_ip, mb_port, mb_subnet, mb_id in self._extract_member_info(
                 ovn_lb.external_ids[pool_key]):
             if mb_ip == backend_ip:
+                if delete:
+                    # The address is all it takes, and the port of a member
+                    # that leaves is often gone already.
+                    self._update_ip_port_mappings(
+                        ovn_lb, backend_ip, None, None, pool_key,
+                        delete=True, member_id=member_id)
+                    return constants.ONLINE
                 member_port = self._get_member_port(mb_ip, mb_subnet)
                 if not member_port:
                     # No port found for the member backend IP, we can determine
@@ -5403,7 +5438,7 @@ class OvnProviderHelper():
                 member[constants.OPERATING_STATUS] = member_statuses[member_id]
             status[constants.MEMBERS].append(member)
 
-        _lb = self._octavia_driver_lib.get_loadbalancer(ovn_lb.name)
+        _lb = self._octavia_lb(ovn_lb.name)
 
         lb_pools = {}
         if hasattr(_lb, "pools") and _lb.pools is not None:
