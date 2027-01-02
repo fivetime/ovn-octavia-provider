@@ -82,7 +82,10 @@ class _VipReach:
 
 
 # Requests that come from OVN, not from a call of the driver.
+# The health check events that waited behind one, done along with it.
+_REQ_TYPE_HM_UPDATE_EVENTS = 'hm_update_events'
 _EVENT_REQ_TYPES = (ovn_const.REQ_TYPE_HM_UPDATE_EVENT,
+                    _REQ_TYPE_HM_UPDATE_EVENTS,
                     ovn_const.REQ_TYPE_LB_CREATE_LRP_ASSOC,
                     ovn_const.REQ_TYPE_LB_DELETE_LRP_ASSOC)
 # What Octavia takes no change of until it is told it is ACTIVE.
@@ -178,6 +181,7 @@ class OvnProviderHelper():
             ovn_const.REQ_TYPE_HM_DELETE: self.hm_delete,
             ovn_const.REQ_TYPE_HM_UPDATE_EVENT: self.hm_update_event,
             ovn_const.REQ_TYPE_OPERATION: self._do_operation,
+            _REQ_TYPE_HM_UPDATE_EVENTS: self.hm_update_events,
         }
 
     @staticmethod
@@ -955,6 +959,8 @@ class OvnProviderHelper():
             lb, table).execute(check_error=True)
 
     def _handle_request(self, request):
+        if request['type'] == ovn_const.REQ_TYPE_HM_UPDATE_EVENT:
+            request = self._with_waiting_events(request)
         status = self._do_request(request)
         if status and request['type'] in _EVENT_REQ_TYPES:
             # Nobody asked for it: a load balancer that is not ready waits
@@ -962,6 +968,25 @@ class OvnProviderHelper():
             status, _ready = self._split_ready(
                 status, _READY_KINDS + (constants.MEMBERS,))
         self._report(status)
+
+    def _with_waiting_events(self, request):
+        """The event with the events that wait right behind it, as one.
+
+        A member that fails brings one event for each of its ports, and each
+        costs a read of the load balancer and a report to Octavia, while
+        what the driver asked for waits behind them.
+        """
+        ovn_lbs = request['info'].get('ovn_lbs')
+        if not ovn_lbs:
+            return request
+        key = 'all' if len(self._workers.threads) == 1 else ovn_lbs[0].name
+        waiting = self._workers.take(
+            key,
+            lambda req: req['type'] == ovn_const.REQ_TYPE_HM_UPDATE_EVENT)
+        if not waiting:
+            return request
+        return {'type': _REQ_TYPE_HM_UPDATE_EVENTS,
+                'info': [req['info'] for req in [request] + waiting]}
 
     def _do_request(self, request):
         """The status to report of the request, None if it failed."""
@@ -5522,21 +5547,49 @@ class OvnProviderHelper():
         return status
 
     def hm_update_event(self, info):
-        statuses = []
-        for ovn_lb in info['ovn_lbs']:
-            verdict = self._hm_event_verdict(ovn_lb, info)
-            if verdict is None:
-                continue
-            member_ids, member_status = verdict
-            member_ids = self._hm_event_news(ovn_lb, member_ids, member_status)
-            if not member_ids:
-                continue
+        return self.hm_update_events([info])
+
+    def hm_update_events(self, infos):
+        """Record each event in its turn, and tell of each row once."""
+        changed = {}
+        for info in infos:
+            for ovn_lb in info['ovn_lbs']:
+                try:
+                    member_ids = self._record_hm_event(ovn_lb, info)
+                except Exception:
+                    if len(infos) == 1:
+                        raise
+                    # The others are recorded, and have to be told of.
+                    LOG.exception('Unexpected exception in a health check '
+                                  'event of load balancer %s', ovn_lb.name)
+                    continue
+                if not member_ids:
+                    continue
+                _row, told = changed.get(ovn_lb.uuid, (None, []))
+                told.extend(mb_id for mb_id in member_ids
+                            if mb_id not in told)
+                changed[ovn_lb.uuid] = (ovn_lb, told)
+        self._operation.lbs = {}
+        try:
+            statuses = [
+                self._get_current_operating_statuses(
+                    ovn_lb, member_ids=member_ids)
+                for ovn_lb, member_ids in changed.values()]
+        finally:
+            del self._operation.lbs
+        return self._merge_statuses(statuses)
+
+    def _record_hm_event(self, ovn_lb, info):
+        """Store what the event changes; the members it changed."""
+        verdict = self._hm_event_verdict(ovn_lb, info)
+        if verdict is None:
+            return []
+        member_ids, member_status = verdict
+        member_ids = self._hm_event_news(ovn_lb, member_ids, member_status)
+        if member_ids:
             self._update_external_ids_member_status(
                 ovn_lb, [(mb_id, member_status) for mb_id in member_ids])
-            statuses.append(self._get_current_operating_statuses(
-                ovn_lb, member_ids=member_ids))
-
-        return self._merge_statuses(statuses)
+        return member_ids
 
     def _hm_event_verdict(self, ovn_lb, info):
         """The members the event is about and the status it gives them.

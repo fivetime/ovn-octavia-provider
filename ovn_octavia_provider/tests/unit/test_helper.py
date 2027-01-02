@@ -10695,6 +10695,83 @@ class TestOperations(ovn_base.TestOvnOctaviaBase):
                 'members': [{'id': 'm', 'operating_status': 'ERROR'}]}],
                 self.reported)
 
+    def _events(self, *members):
+        """Health check events, one for each (row, member, status)."""
+        self.verdicts = {
+            number: ([member], status)
+            for number, (_row, member, status) in enumerate(members)}
+        mock.patch.object(
+            self.helper, '_hm_event_verdict',
+            side_effect=lambda ovn_lb, info: self.verdicts[info['n']]).start()
+        mock.patch.object(self.helper, '_hm_event_news',
+                          side_effect=lambda lb, ids, status: ids).start()
+        self.stored = mock.patch.object(
+            self.helper, '_update_external_ids_member_status').start()
+        self.current = mock.patch.object(
+            self.helper, '_get_current_operating_statuses',
+            side_effect=lambda ovn_lb, member_ids: {'members': [
+                {'id': member, 'operating_status': 'ERROR'}
+                for member in member_ids]}).start()
+        return [{'type': ovn_const.REQ_TYPE_HM_UPDATE_EVENT,
+                 'info': {'ovn_lbs': [row], 'n': number}}
+                for number, (row, _member, _status) in enumerate(members)]
+
+    def test_events_that_wait_are_told_of_together(self):
+        row = mock.Mock(uuid='row')
+        row.name = 'lb'
+        first, second, third = self._events(
+            (row, 'm1', 'ERROR'), (row, 'm2', 'ERROR'), (row, 'm1', 'ONLINE'))
+        with mock.patch.object(self.helper._workers, 'take',
+                               return_value=[second, third]) as take:
+            self.helper._handle_request(first)
+        self.assertEqual('lb', take.call_args.args[0])
+        wanted = take.call_args.args[1]
+        self.assertTrue(wanted(second))
+        self.assertFalse(wanted({'type': ovn_const.REQ_TYPE_MEMBER_CREATE}))
+        # Each is recorded, in its turn.
+        self.assertEqual(
+            [mock.call(row, [('m1', 'ERROR')]),
+             mock.call(row, [('m2', 'ERROR')]),
+             mock.call(row, [('m1', 'ONLINE')])], self.stored.mock_calls)
+        self.current.assert_called_once_with(row, member_ids=['m1', 'm2'])
+        self.assertEqual(1, len(self.reported))
+
+    def test_an_event_that_fails_does_not_silence_the_others(self):
+        row = mock.Mock(uuid='row')
+        row.name = 'lb'
+        first, second, third = self._events(
+            (row, 'm1', 'ERROR'), (row, 'm2', 'ERROR'), (row, 'm3', 'ERROR'))
+        self.stored.side_effect = [None, ValueError(), None]
+        with mock.patch.object(self.helper._workers, 'take',
+                               return_value=[second, third]):
+            self.helper._handle_request(first)
+        self.current.assert_called_once_with(row, member_ids=['m1', 'm3'])
+        self.assertEqual(1, len(self.reported))
+
+    def test_events_of_the_rows_of_a_load_balancer_read_it_once(self):
+        tcp, udp = mock.Mock(uuid='tcp'), mock.Mock(uuid='udp')
+        tcp.name = udp.name = 'lb'
+        first, second = self._events((tcp, 'm1', 'ERROR'),
+                                     (udp, 'm2', 'ERROR'))
+        self.current.side_effect = (
+            lambda ovn_lb, member_ids: self.helper._octavia_lb('lb') and {})
+        with mock.patch.object(self.helper._workers, 'take',
+                               return_value=[second]):
+            self.helper._handle_request(first)
+        self.assertEqual(2, self.current.call_count)
+        (self.helper._octavia_driver_lib.get_loadbalancer.
+            assert_called_once_with('lb'))
+
+    def test_with_one_worker_events_of_any_load_balancer_are_taken(self):
+        self.helper._workers.threads = [None]
+        row = mock.Mock(uuid='row')
+        row.name = 'lb'
+        first, = self._events((row, 'm1', 'ERROR'))
+        with mock.patch.object(self.helper._workers, 'take',
+                               return_value=[]) as take:
+            self.helper._handle_request(first)
+        self.assertEqual('all', take.call_args.args[0])
+
     def test_an_event_with_nothing_to_tell(self):
         status = {'pools': [{'id': 'p', 'provisioning_status': 'ACTIVE'}]}
         req_type = ovn_const.REQ_TYPE_HM_UPDATE_EVENT

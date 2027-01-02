@@ -61,6 +61,47 @@ class TestOrderedWorkers(base.BaseTestCase):
         self.assertFalse(pool.has('a'))
         self.assertFalse(pool.has('b'))
 
+    def test_what_runs_takes_what_waits_behind_it_while_wanted(self):
+        done, taken, end = [], [], threading.Event()
+
+        def handle(request):
+            if request == 'first':
+                # Those of the key that wait are there by now.
+                submitted.wait(TIMEOUT)
+                taken.extend(pool.take('a', lambda req: req.startswith('e')))
+            done.append(request)
+            if request == 'last':
+                end.set()
+
+        submitted = threading.Event()
+        pool = self._workers(handle, count=2)
+        for request in ('first', 'e1', 'e2', 'other', 'e3', 'last'):
+            pool.submit('a', request)
+        submitted.set()
+        self.assertTrue(end.wait(TIMEOUT))
+        self.assertEqual(['e1', 'e2'], taken)
+        # Nothing overtakes what was not wanted.
+        self.assertEqual(['first', 'other', 'e3', 'last'], done)
+
+    def test_taking_all_that_waits_leaves_the_key_done(self):
+        started, submitted = threading.Event(), threading.Event()
+        taken = []
+
+        def handle(request):
+            started.set()
+            submitted.wait(TIMEOUT)
+            taken.extend(pool.take('a', lambda req: True))
+
+        pool = self._workers(handle, count=1)
+        pool.submit('a', 'first')
+        self.assertTrue(started.wait(TIMEOUT))
+        pool.submit('a', 'second')
+        submitted.set()
+        self._finish(pool)
+        self.assertEqual(['second'], taken)
+        self.assertFalse(pool.has('a'))
+        self.assertEqual([], pool.take('a', lambda req: True))
+
     def test_a_stuck_key_holds_up_only_itself(self):
         release, others, done = threading.Event(), threading.Event(), []
 
